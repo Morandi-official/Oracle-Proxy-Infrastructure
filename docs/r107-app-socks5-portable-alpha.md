@@ -13,7 +13,7 @@
 1. Inspect repository source, CI provenance, the file allowlist and SHA256SUMS; extract the ZIP to a user-owned directory. No administrator rights or installation are needed.
 2. Have the official Windows OpenSSH Client available and a server you are authorized to access through SSH. Keep host/user/private key data local.
 3. Independently verify the server SSH host key fingerprint; register it in the user's %USERPROFILE%\\.ssh\\known_hosts. Missing trusted host-key data is a hard refusal; the client never asks you to disable host-key validation.
-4. Select the existing local SSH private key from the GUI. Start OracleProxy.AppSocks5.GUI.Experimental.exe, enter server name/IP, SSH username/port, then explicitly click 连接应用级代理.
+4. Select the existing local SSH private key from the GUI. Start OracleProxy.AppSocks5.GUI.Experimental.exe, enter server name/IP, SSH username/port, then explicitly click "连接应用级代理".
 5. After it reports local 127.0.0.1:10880 readiness, manually configure **only a separate test application** for SOCKS5 at that address with proxy-side hostname resolution. R107 does not modify Edge, Windows, DNS or system proxy. GUI buttons can separately probe HTTPS destinations through the local SOCKS5.
 6. Click 断开代理 or close the GUI. It stops only the owned helper/SSH process tree using Windows Job Objects. Other software remains untouched.
 

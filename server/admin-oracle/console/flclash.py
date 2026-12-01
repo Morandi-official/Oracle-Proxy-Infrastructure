@@ -86,7 +86,11 @@ def configuration(row,state,peer,private_key):
     v4=next(str(ipaddress.ip_interface(a).ip) for a in peer['allowed_ips'] if ipaddress.ip_interface(a).version==4)
     v6info=ipv6_info()
     v6=next((str(ipaddress.ip_interface(a).ip) for a in peer['allowed_ips'] if ipaddress.ip_interface(a).version==6 and v6info and ipaddress.ip_interface(a).ip in ipaddress.ip_network(v6info['prefix'])),None)
-    node={'name':'Proxy UDP','type':'wireguard','server':transport_address(),'port':443,
+    # Dial the kernel's real UDP listener. 443 and 8443 only reach it through the
+    # native-udp iptables REDIRECT rules, which some client networks drop; the
+    # listen port is the one path that does not depend on that translation.
+    listen_port=int(state.get('listen_port') or 51820)
+    node={'name':'Proxy UDP','type':'wireguard','server':transport_address(),'port':listen_port,
           'ip':v4,'private-key':private_key,'public-key':state['server_public_key'],
           'udp':True,'mtu':1280,'persistent-keepalive':25,'remote-dns-resolve':True,
           'dns':['https://1.1.1.1/dns-query'],'allowed-ips':['0.0.0.0/0']+(['::/0'] if v6 else [])}

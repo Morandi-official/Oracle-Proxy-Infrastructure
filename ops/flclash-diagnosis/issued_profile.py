@@ -95,9 +95,11 @@ def probe_account(admin, account_id, expected_backup):
             print("WINDOWS_PROXY_ONLY=" + ("PASS" if proxy_ok else "FAIL"), flush=True)
             alternate = copy.deepcopy(profile)
             nodes = [node for node in alternate["proxies"] if node["server"] == expected_backup]
-            if len(nodes) != 1 or nodes[0]["port"] != 443:
-                raise RuntimeError("ISSUED_BACKUP_PORT_NOT_443")
-            nodes[0]["port"] = 8443
+            if len(nodes) != 1 or nodes[0]["port"] not in (51820, 443, 8443):
+                raise RuntimeError("ISSUED_PRIMARY_PORT_UNEXPECTED")
+            # The issued node dials the kernel listen port; prove a second native
+            # UDP entry (redirected to the same kernel port) works as well.
+            nodes[0]["port"] = 8443 if nodes[0]["port"] != 8443 else 51820
             print("WINDOWS_BACKUP_PORT_8443_TEST", flush=True)
             alternate_ok = probe(binary, alternate, {expected_backup}, "2603:c020:c015:8100::10")
             print("WINDOWS_BACKUP_PORT_8443=" + ("PASS" if alternate_ok else "FAIL"), flush=True)

@@ -162,11 +162,11 @@ def main(binary):
   controller.ensure('127.0.0.2')
   Path('/proc/sys/net/ipv4/conf/wgopbackup/rp_filter').write_text('2\n')
   ingress.READY.write_text(controller.public_key+'\n');ingress.READY.chmod(0o600)
-  # Loopback-generated encrypted packets use OUTPUT in this empty namespace.
-  # Preserve the backup address when mapping its advertised port to wgopbackup.
+  # The backup is a loopback alias in this namespace. Redirect its locally
+  # generated traffic to the second listener on the assigned loopback address.
   controller.ensure_rule('iptables','nat','OUTPUT',[
    '-d','127.0.0.2/32','-p','udp','--dport',str(LISTEN_PORT),
-   '-m','comment','--comment','fixture-local-backup','-j','DNAT','--to-destination',f'127.0.0.2:{ingress.PORT}',
+   '-m','comment','--comment','fixture-local-backup','-j','REDIRECT','--to-ports',str(ingress.PORT),
   ])
   plan=[{'public_key':client_public,'addresses':['10.77.0.2/32','fd42:6f70:78:77::2/128'],'roles':['primary'],'active':True}]
   controller.sync(plan)
@@ -193,7 +193,11 @@ def main(binary):
    expect_tunnel(response,'http://10.77.0.1:18080/primary',lambda:process.poll() is None)
    plan[0]['roles']=['backup'];controller.sync(plan)
    for host in ('10.77.0.1','[fd42:6f70:78:77::1]'):
-    expect_tunnel(response,'http://'+host+':18080/permission-switch',lambda:process.poll() is None)
+    try:expect_tunnel(response,'http://'+host+':18080/permission-switch',lambda:process.poll() is None)
+    except AssertionError:
+     handshake=any(int(line.split()[1])>0 for line in run('wg','show','wgopbackup','latest-handshakes').splitlines())
+     print(f'MIHOMO_BACKUP_PERMISSION_SWITCH_FAMILY={6 if host.startswith("[") else 4};HANDSHAKE={int(handshake)}',flush=True)
+     raise
    assert any(int(line.split()[1])>0 for line in run('wg','show','wgopbackup','latest-handshakes').splitlines())
    plan[0]['roles']=['primary'];controller.sync(plan)
    expect_tunnel(response,'http://10.77.0.1:18080/revoked-backup',lambda:process.poll() is None)

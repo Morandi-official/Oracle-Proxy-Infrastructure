@@ -1,1 +1,4 @@
-{"operation": "deploy","request_id": "native-port-monitor-subscription-fix"}
+{
+  "operation": "deploy",
+  "request_id": "native-port-monitor-subscription-fix"
+}

@@ -75,48 +75,42 @@ def download_profile(url, profile_id):
         raise RuntimeError(f"IMPORT_HTTP_{error.code}") from None
 
 
-def probe_account(admin, account_id, expected_backup):
+def probe_account(admin, account_id, expected_exit, listen_port):
     created = admin.api("/api/flclash/create", {"user_id": account_id}, expected=201)["profile"]
     profile_id = str(uuid.UUID(created["id"]))
     path = "/api/flclash/" + profile_id
     try:
         url = admin.api(path, {"action": "link"})["url"]
         profile = download_profile(url, profile_id)
-        print("PRODUCTION_FLCLASH_IMPORT=PASS", flush=True)
-        profile["tun"]["enable"] = False
-        exits = {node["server"] for node in profile["proxies"] if node["type"] == "wireguard"}
-        if expected_backup not in exits:
-            raise RuntimeError("ISSUED_BACKUP_NODE_MISSING")
-        if any(ipaddress.ip_address(address).version != 4 for address in exits):
+        nodes = profile["proxies"]
+        if not nodes or any(node["type"] != "wireguard" or node["port"] != listen_port for node in nodes):
+            raise RuntimeError("ISSUED_PRIMARY_PORT_UNEXPECTED")
+        exits = {node["server"] for node in nodes}
+        if expected_exit not in exits or any(ipaddress.ip_address(address).version != 4 for address in exits):
             raise RuntimeError("ISSUED_UDP_ENDPOINT_INVALID")
+        print(f"PRODUCTION_FLCLASH_IMPORT=PASS;UDP_PORT={listen_port}", flush=True)
+        profile["tun"]["enable"] = False
         binary = str(Path(sys.argv[1]).resolve())
-        proxy_ok = probe(binary, profile, {expected_backup}, "2603:c020:c015:8100::10")
-        if os.environ.get("TEST_FLCLASH_WINDOWS_TUN") == "1":
-            print("WINDOWS_PROXY_ONLY=" + ("PASS" if proxy_ok else "FAIL"), flush=True)
-            alternate = copy.deepcopy(profile)
-            nodes = [node for node in alternate["proxies"] if node["server"] == expected_backup]
-            if len(nodes) != 1 or nodes[0]["port"] not in (51820, 443, 8443):
-                raise RuntimeError("ISSUED_PRIMARY_PORT_UNEXPECTED")
-            # The issued node dials the kernel listen port; prove a second native
-            # UDP entry (redirected to the same kernel port) works as well.
-            nodes[0]["port"] = 8443 if nodes[0]["port"] != 8443 else 51820
-            print("WINDOWS_BACKUP_PORT_8443_TEST", flush=True)
-            alternate_ok = probe(binary, alternate, {expected_backup}, "2603:c020:c015:8100::10")
-            print("WINDOWS_BACKUP_PORT_8443=" + ("PASS" if alternate_ok else "FAIL"), flush=True)
-            if not alternate_ok:
-                raise RuntimeError("ISSUED_PROFILE_ALTERNATE_PORT_FAILED")
-            if not probe_tun(binary, profile, expected_backup):
-                raise RuntimeError("ISSUED_PROFILE_WINDOWS_TUN_FAILED")
-        elif not proxy_ok:
+        if not probe(binary, profile, {expected_exit}, "2603:c020:c015:8100::10"):
             raise RuntimeError("ISSUED_PROFILE_PROXY_FAILED")
         for _ in range(8):
             profiles = admin.api("/api/flclash")["profiles"]
             ci_profile = next(row for row in profiles if row["id"] == profile_id)
             if ci_profile.get("last_used_at"):
                 print("ISSUED_PROFILE_SERVER_HANDSHAKE=PASS", flush=True)
-                return
+                break
             time.sleep(2)
-        raise RuntimeError("ISSUED_PROFILE_HANDSHAKE_NOT_OBSERVED")
+        else:
+            raise RuntimeError("ISSUED_PROFILE_HANDSHAKE_NOT_OBSERVED")
+        if os.environ.get("TEST_FLCLASH_WINDOWS_TUN") == "1":
+            if not probe_tun(binary, copy.deepcopy(profile), expected_exit):
+                raise RuntimeError("ISSUED_PROFILE_WINDOWS_TUN_FAILED")
+            alternate = copy.deepcopy(profile)
+            alternate_node, = (node for node in alternate["proxies"] if node["server"] == expected_exit)
+            alternate_node["port"] = 8443
+            if not probe(binary, alternate, {expected_exit}, "2603:c020:c015:8100::10"):
+                raise RuntimeError("ISSUED_PROFILE_ALTERNATE_PORT_FAILED")
+            print("WINDOWS_ALTERNATE_PORT_8443=PASS", flush=True)
     finally:
         if admin.api(path, {"action": "revoke"}).get("deleted") is not True:
             raise RuntimeError("CI_FLCLASH_PROFILE_RETIREMENT_UNCONFIRMED")
@@ -127,6 +121,14 @@ def main():
     admin = Admin()
     username = "ci-flclash-" + uuid.uuid4().hex
     state = admin.api("/api/control")
+    listen_port = state["listen_port"]
+    if listen_port != 51820:
+        raise RuntimeError("PRODUCTION_LISTENER_PORT_UNEXPECTED")
+    endpoints = state["ingress_endpoints"]
+    role = "backup" if endpoints.get("backup") else "primary"
+    expected_exit = endpoints[role]
+    if ipaddress.ip_address(expected_exit).version != 4:
+        raise RuntimeError("PRODUCTION_INGRESS_INVALID")
     if any(user.get("username") == username or user.get("name") == username for user in state["users"]):
         raise RuntimeError("TEMPORARY_ACCOUNT_COLLISION")
     try:
@@ -139,8 +141,8 @@ def main():
             "quota_bytes": 10485760,
             "expires_at": int(time.time()) + 3600,
             "enabled": True,
-            "ingress_access": "backup",
-            "ingress_preferred": "backup",
+            "ingress_access": role,
+            "ingress_preferred": role,
         }})
         account_id = str(uuid.UUID(saved["saved_user_id"]))
         if not any(user["id"] == account_id and user.get("username") == username and
@@ -148,7 +150,9 @@ def main():
                    for user in saved["users"]):
             raise RuntimeError("TEMPORARY_ACCOUNT_NOT_VERIFIED")
         print("TEMPORARY_ACCOUNT_CREATED=PASS", flush=True)
-        probe_account(admin, account_id, saved["ingress_endpoints"]["backup"])
+        if saved["ingress_endpoints"].get(role) != expected_exit:
+            raise RuntimeError("PRODUCTION_INGRESS_CHANGED")
+        probe_account(admin, account_id, expected_exit, listen_port)
     finally:
         state = admin.api("/api/control")
         owned = [user for user in state["users"] if user.get("name") == username]

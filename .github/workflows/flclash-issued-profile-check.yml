@@ -2,7 +2,7 @@ name: Verify a production-issued FlClash profile
 on:
   push:
     branches: [main]
-    paths: [.github/workflows/flclash-issued-profile-check.yml]
+    paths: [.github/workflows/flclash-issued-profile-check.yml, ops/flclash-diagnosis/issued_profile.py]
 permissions:
   contents: read
 concurrency:
@@ -27,7 +27,7 @@ jobs:
           echo "8ec92e7b2fdc6b853ba00156bab7e4e965c8b0d843b8c4ac8ab98795f02ad524  $candidate" | sha256sum --check --status
           gzip -dc "$candidate" > "$RUNNER_TEMP/mihomo-1.19.33"
           chmod 700 "$RUNNER_TEMP/mihomo-1.19.33"
-      - name: Issue, download, connect, and retire a backup-only profile
+      - name: Issue, download, connect, and retire a dedicated profile
         env:
           ADMIN_LOCAL_ACCEPTANCE_USERNAME: ${{ secrets.ORACLE_ADMIN_LOCAL_USERNAME }}
           ADMIN_LOCAL_ACCEPTANCE_PASSWORD: ${{ secrets.ORACLE_ADMIN_LOCAL_PASSWORD }}
@@ -59,7 +59,7 @@ jobs:
           if ($exes.Count -ne 1) { throw 'Expected exactly one Mihomo executable' }
           Copy-Item (Join-Path $dir 'driver/wintun/bin/amd64/wintun.dll') $exes[0].DirectoryName -Force
           "FLCLASH_MIHOMO=$($exes[0].FullName)" >> $env:GITHUB_ENV
-      - name: Compare Windows UDP 443 and 8443, then verify TUN
+      - name: Verify the issued listener port and Windows TUN, then check UDP 8443
         shell: pwsh
         env:
           ADMIN_LOCAL_ACCEPTANCE_USERNAME: ${{ secrets.ORACLE_ADMIN_LOCAL_USERNAME }}

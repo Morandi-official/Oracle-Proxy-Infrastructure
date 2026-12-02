@@ -19,6 +19,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 ROOT=Path(__file__).resolve().parents[1]
+LISTEN_PORT=51820
 
 def run(*args,input=None):return subprocess.run(args,input=input,text=True,capture_output=True,check=True).stdout.strip()
 
@@ -48,8 +49,11 @@ def main(binary):
  function=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='configuration')
  env={'ipaddress':ipaddress,'endpoint_config':type('Catalog',(),{'read':staticmethod(lambda:None)}),'transport_address':lambda:'127.0.0.1','ipv6_info':lambda:{'prefix':'fd42:6f70:78:77::/64'}}
  exec(compile(ast.Module(body=[function],type_ignores=[]),'actual-profile-renderer','exec'),env)
- config=env['configuration'](None,{'server_public_key':public},{'allowed_ips':['10.77.0.2/32','fd42:6f70:78:77::2/128']},client_private)
+ listener_state={'server_public_key':public,'listen_port':LISTEN_PORT}
+ peer={'allowed_ips':['10.77.0.2/32','fd42:6f70:78:77::2/128']}
+ config=env['configuration'](None,listener_state,peer,client_private)
  assert len(config['proxies'])==1 and config['rules']==['MATCH,Proxy UDP'] and not config['proxy-groups']
+ assert config['proxies'][0]['port']==LISTEN_PORT
  assert config['proxies'][0]['dns']==['https://1.1.1.1/dns-query']
  request_count=[0];dns_sources=[]
  class Handler(http.server.BaseHTTPRequestHandler):
@@ -83,7 +87,8 @@ def main(binary):
  class V6(http.server.ThreadingHTTPServer):address_family=socket.AF_INET6
  with tempfile.TemporaryDirectory() as directory:
   folder=Path(directory);keyfile=folder/'server.key';keyfile.write_text(private+'\n');keyfile.chmod(0o600)
-  run('wg','set','wg0','private-key',str(keyfile),'listen-port','443','peer',client_public,'allowed-ips','10.77.0.2/32,fd42:6f70:78:77::2/128')
+  run('wg','set','wg0','private-key',str(keyfile),'listen-port',str(LISTEN_PORT),
+      'peer',client_public,'allowed-ips',','.join(peer['allowed_ips']))
   run('ip','addr','add','10.77.0.1/24','dev','wg0')
   run('ip','-6','addr','add','fd42:6f70:78:77::1/64','dev','wg0','nodad')
   run('ip','link','set','wg0','up')
@@ -127,7 +132,7 @@ def main(binary):
    print('MIHOMO_REMOTE_DOH_REAL_TLS_DNS_THROUGH_WIREGUARD_NO_DIRECT_RESOLVER=PASS',flush=True)
    rows=run('wg','show','wg0','transfer').splitlines();assert any(int(r.split()[1])>0 and int(r.split()[2])>0 for r in rows)
    assert any(int(r.split()[1])>0 for r in run('wg','show','wg0','latest-handshakes').splitlines())
-   print('MIHOMO_EXPORT_REAL_WIREGUARD_UDP443_IPV4_AND_IPV6=PASS',flush=True)
+   print(f'MIHOMO_EXPORT_REAL_WIREGUARD_UDP{LISTEN_PORT}_IPV4_AND_IPV6=PASS',flush=True)
    run('wg','set','wg0','peer',client_public,'remove');before=request_count[0]
    try:answer=fetch('http://10.77.0.1:18080/after-revoke',timeout=4)
    except (OSError,TimeoutError,http.client.HTTPException):answer=b''
@@ -157,17 +162,22 @@ def main(binary):
   controller.ensure('127.0.0.2')
   Path('/proc/sys/net/ipv4/conf/wgopbackup/rp_filter').write_text('2\n')
   ingress.READY.write_text(controller.public_key+'\n');ingress.READY.chmod(0o600)
-  # Loopback-generated encrypted packets use OUTPUT rather than physical
-  # PREROUTING in this empty namespace. Production uses the typed ingress rules.
-  controller.ensure_rule('iptables','nat','OUTPUT',['-d','127.0.0.2/32','-p','udp','--dport','443','-m','comment','--comment','fixture-local-backup','-j','REDIRECT','--to-ports','51821'])
+  # Loopback-generated encrypted packets use OUTPUT in this empty namespace.
+  # Preserve the backup address when mapping its advertised port to wgopbackup.
+  controller.ensure_rule('iptables','nat','OUTPUT',[
+   '-d','127.0.0.2/32','-p','udp','--dport',str(LISTEN_PORT),
+   '-m','comment','--comment','fixture-local-backup','-j','DNAT','--to-destination',f'127.0.0.2:{ingress.PORT}',
+  ])
   plan=[{'public_key':client_public,'addresses':['10.77.0.2/32','fd42:6f70:78:77::2/128'],'roles':['primary'],'active':True}]
   controller.sync(plan)
   catalog={'primary':{'public_ipv4':'127.0.0.1'},'backup':{'public_ipv4':'127.0.0.2'}}
   env['endpoint_config']=type('Catalog',(),{'read':staticmethod(lambda:catalog)})
   row=type('Profile',(),{'account_id':'fixture'})()
-  snapshot={'server_public_key':public,'endpoint_public_keys':{'primary':public,'backup':controller.public_key},'users':[{'id':'fixture','ingress':{'access':'primary','preferred':'primary'}}]}
-  config=env['configuration'](row,snapshot,{'allowed_ips':['10.77.0.2/32','fd42:6f70:78:77::2/128']},client_private)
+  snapshot={**listener_state,'endpoint_public_keys':{'primary':public,'backup':controller.public_key},
+            'users':[{'id':'fixture','ingress':{'access':'primary','preferred':'primary'}}]}
+  config=env['configuration'](row,snapshot,peer,client_private)
   assert len(config['proxies'])==2 and len(config['proxy-groups'])==1
+  assert [(n['server'],n['port']) for n in config['proxies']]==[('127.0.0.1',LISTEN_PORT),('127.0.0.2',LISTEN_PORT)]
   assert all(n['private-key']==client_private for n in config['proxies'])
   config['tun']['enable']=False;config['dns']['enable']=False
   config['proxy-groups'][0].update(url='http://10.77.0.1:18080/health',interval=1,timeout=500)

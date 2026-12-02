@@ -64,6 +64,27 @@ class FlClashTests(TestCase):
   self.assertEqual(response.status_code,200)
   self.assertEqual(response['Subscription-Userinfo'],f'upload=23; download=87; total=1000000; expire={expiry}')
   self.assertEqual(FlClashProfile.objects.count(),1)
+ def test_android_0896_subscription_only_relays_flclash_outer_udp(self):
+  self.create();url=self.link(FlClashProfile.objects.get().pk)
+  android='FlClash/v0.8.96 clash-verge Platform/android'
+  with patch.object(flclash,'transport_address',return_value='152.67.156.100'):
+   default=self.download(url)
+   response=self.client.get(url,secure=True,headers={'User-Agent':android})
+   explicit=self.download(url+'?compat=android-0.8.96')
+   for user_agent in (android.replace('android','windows'),android.replace('0.8.96','0.9.5'),'clash-verge/v2.4.2'):
+    with self.subTest(user_agent=user_agent):
+     self.assertEqual(self.client.get(url,secure=True,headers={'User-Agent':user_agent}).content,default.content)
+  self.assertEqual(response.status_code,200)
+  self.assertEqual(response.content,explicit.content)
+  self.assertEqual(response['Subscription-Userinfo'],default['Subscription-Userinfo'])
+  self.assertEqual(response['Content-Disposition'],default['Content-Disposition'])
+  self.assertIn('User-Agent',response['Vary'])
+  self.assertIn('no-store',response['Cache-Control'])
+  expected=json.loads(default.content)
+  expected['rules'].insert(0,'AND,((IN-TYPE,TUN),(NETWORK,UDP),(IP-CIDR,152.67.156.100/32,no-resolve),'
+                              '(DST-PORT,51820),(PROCESS-NAME,com.follow.clash)),DIRECT')
+  self.assertEqual(json.loads(response.content),expected)
+  self.assertEqual(self.engine.device_count(self.user['id']),1)
  def test_two_native_devices_leave_only_one_configuration_without_pending_refusal(self):
   for key in (base64.b64encode(bytes([14])*32).decode(),base64.b64encode(bytes([15])*32).decode()):
    self.engine.dispatch({'operation':'peer.enroll','actor':'local:1','data':{'public_key':key,'user_id':self.user['id'],'name':'native','machine_name':'native','client_version':'0.3.0','confirm':True}})

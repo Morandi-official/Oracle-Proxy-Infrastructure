@@ -12,10 +12,13 @@ from django.conf import settings
 from django.db import DatabaseError
 from django.http import HttpResponse, JsonResponse
 from django.utils import timezone
+from django.utils.cache import patch_vary_headers
 from django.views.decorators.http import require_GET, require_POST
 from . import client_api, control, endpoint_config
 from .models import Audit, ClientAccount, FlClashProfile
 from .transports import transport_address, ipv6_info
+
+ANDROID_0896_USER_AGENT = ('flclash/v0.8.96', 'clash-verge', 'platform/android')
 
 
 def cipher():
@@ -82,7 +85,7 @@ def material(row):
     except (InvalidToken,ValueError,UnicodeError):raise ValueError('PROFILE_KEY_UNAVAILABLE') from None
 
 
-def configuration(row,state,peer,private_key):
+def configuration(row,state,peer,private_key,*,android_0896=False):
     v4=next(str(ipaddress.ip_interface(a).ip) for a in peer['allowed_ips'] if ipaddress.ip_interface(a).version==4)
     v6info=ipv6_info()
     v6=next((str(ipaddress.ip_interface(a).ip) for a in peer['allowed_ips'] if ipaddress.ip_interface(a).version==6 and v6info and ipaddress.ip_interface(a).ip in ipaddress.ip_network(v6info['prefix'])),None)
@@ -111,8 +114,18 @@ def configuration(row,state,peer,private_key):
         group={'name':'Proxy UDP','type':'fallback','proxies':[n['name'] for n in nodes],
                'url':'https://1.1.1.1/cdn-cgi/trace','interval':30,'lazy':False,'timeout':5000}
     else:nodes=[node];group=None
-    # JSON is a strict YAML subset accepted by Mihomo and FlClash. All business
-    # traffic uses the UDP node/group; no DIRECT or alternate carrier fallback.
+    rules = []
+    if android_0896:
+        # Android can capture sockets opened before the VPN starts. Relay only
+        # FlClash's recaptured outer UDP packets via a socket opened after TUN.
+        for item in nodes:
+            endpoint = ipaddress.IPv4Address(item['server'])
+            rules.append(
+                f'AND,((IN-TYPE,TUN),(NETWORK,UDP),(IP-CIDR,{endpoint}/32,no-resolve),'
+                f'(DST-PORT,{item["port"]}),(PROCESS-NAME,com.follow.clash)),DIRECT'
+            )
+    rules.append('MATCH,Proxy UDP')
+    # JSON is a strict YAML subset accepted by Mihomo and FlClash.
     # Resolver packets use the same WireGuard outbound; numeric endpoint avoids
     # a bootstrap DNS lookup. FlClash owns enabling its OS TUN / kill switch.
     return {'mixed-port':7890,'allow-lan':False,'bind-address':'127.0.0.1',
@@ -121,7 +134,7 @@ def configuration(row,state,peer,private_key):
             'dns':{'enable':True,'ipv6':bool(v6),'enhanced-mode':'fake-ip',
                    'respect-rules':True,'nameserver':['https://1.1.1.1/dns-query'],
                    'proxy-server-nameserver':['https://1.1.1.1/dns-query']},
-            'proxies':nodes,'proxy-groups':[group] if group else [], 'rules':['MATCH,Proxy UDP']}
+            'proxies':nodes,'proxy-groups':[group] if group else [], 'rules':rules}
 
 
 @require_GET
@@ -221,8 +234,14 @@ def download(request,profile_id,token):
     if not row or not secrets.compare_digest(row.token_hash,hashlib.sha256(token.encode()).hexdigest()):return HttpResponse(status=404)
     try:
         state,peer,user=active_state(row,'system:client-api')
-        data=configuration(row,state,peer,material(row)['private_key'])
+        user_agent = tuple(request.headers.get('User-Agent', '').casefold().split())
+        android_0896 = (
+            user_agent == ANDROID_0896_USER_AGENT
+            or request.GET.get('compat') == 'android-0.8.96'
+        )
+        data=configuration(row,state,peer,material(row)['private_key'],android_0896=android_0896)
         result=HttpResponse(json.dumps(data,ensure_ascii=False,indent=2)+'\n',content_type='application/yaml; charset=utf-8')
+        patch_vary_headers(result, ['User-Agent'])
         result['Content-Disposition']='attachment; filename="Proxy-UDP.yaml"'
         usage=user['usage']
         result['Subscription-Userinfo']=(f"upload={usage['rx']}; download={usage['tx']}; "

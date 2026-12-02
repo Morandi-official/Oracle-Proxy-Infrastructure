@@ -22,16 +22,22 @@ class IngressAccessTests(SimpleTestCase):
  def test_flclash_permission_change_keeps_same_key_and_two_stable_nodes(self):
   row=SimpleNamespace(account_id='account')
   user={'id':'account','ingress':{'access':'primary','preferred':'primary'}}
-  state={'server_public_key':KEY1,'endpoint_public_keys':{'primary':KEY1,'backup':KEY2},'users':[user]}
+  state={'server_public_key':KEY1,'endpoint_public_keys':{'primary':KEY1,'backup':KEY2},'users':[user],
+         'listen_port':51900}
   peer={'allowed_ips':['10.77.0.2/32']};private=base64.b64encode(bytes([3])*32).decode()
   with patch.object(endpoint_config,'read',return_value=CATALOG),patch.object(flclash,'ipv6_info',return_value=None),patch.object(flclash,'transport_address',return_value=PRIMARY):
    before=flclash.configuration(row,state,peer,private)
    user['ingress']={'access':'backup','preferred':'backup'}
    after=flclash.configuration(row,state,peer,private)
+   android=flclash.configuration(row,state,peer,private,android_0896=True)
   self.assertEqual({node['server'] for node in before['proxies']},{PRIMARY,BACKUP})
   self.assertTrue(all(node['private-key']==private for node in before['proxies']+after['proxies']))
   self.assertEqual(before['proxy-groups'][0]['type'],'fallback');self.assertEqual(after['proxy-groups'][0]['proxies'][0],'备用 IP UDP')
   self.assertEqual(before['rules'],['MATCH,Proxy UDP']);self.assertEqual(after['rules'],before['rules'])
+  self.assertEqual(android['rules'],[
+   f'AND,((IN-TYPE,TUN),(NETWORK,UDP),(IP-CIDR,{endpoint}/32,no-resolve),'
+   '(DST-PORT,51900),(PROCESS-NAME,com.follow.clash)),DIRECT' for endpoint in (BACKUP,PRIMARY)
+  ]+after['rules'])
 
  def test_client_state_primary_only_and_switched_default_keep_logical_endpoint(self):
   from django.utils import timezone

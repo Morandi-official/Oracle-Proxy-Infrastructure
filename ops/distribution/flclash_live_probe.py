@@ -71,11 +71,12 @@ def render(state, private, public):
     return profile
 
 
-def probe(binary, profile, exits, ipv6):
+def probe(binary, profile, exits, ipv6, *, scenario=None):
     with tempfile.TemporaryDirectory(prefix="flclash-ci-") as work:
         path = Path(work) / "profile.yaml"
         with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
             json.dump(profile, file)
+        started = time.monotonic()
         with subprocess.Popen([binary, "-d", work, "-f", str(path)],
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as mihomo:
             results = {}
@@ -93,6 +94,7 @@ def probe(binary, profile, exits, ipv6):
                         time.sleep(0.15)
                 for name, url in (("NUMERIC", "https://1.1.1.1/cdn-cgi/trace"),
                                   ("DNS", "https://www.cloudflare.com/cdn-cgi/trace")):
+                    test_started = started if name == "NUMERIC" else time.monotonic()
                     outcome = "NO_RESPONSE"
                     for _ in range(2):
                         if mihomo.poll() is not None:
@@ -104,6 +106,9 @@ def probe(binary, profile, exits, ipv6):
                         exit_ip = re.search(r"(?m)^ip=(\S+)$", result.stdout)
                         if result.returncode == 0 and exit_ip and (exit_ip[1] in exits or name == "DNS" and exit_ip[1] == ipv6):
                             results[name] = True
+                            if scenario:
+                                elapsed_ms = round(1000 * (time.monotonic() - test_started))
+                                print(f"MIHOMO_CLOUD_{scenario}_{name}_MS={elapsed_ms}", flush=True)
                             break
                         outcome = f"CURL_{result.returncode}" if result.returncode else "UNEXPECTED_EXIT"
                         time.sleep(0.5)

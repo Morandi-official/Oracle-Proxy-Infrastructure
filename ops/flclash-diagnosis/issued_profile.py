@@ -20,6 +20,7 @@ from flclash_live_probe import NoRedirect, probe
 from windows_tun import probe_tun
 
 BASE = "https://vpn-admin.morandi.dpdns.org"
+ANDROID_USER_AGENT = "FlClash/v0.8.96 clash-verge Platform/android"
 
 
 class Admin:
@@ -59,20 +60,58 @@ class Admin:
         return json.loads(self.request(path, body, "application/json", expected))
 
 
-def download_profile(url, profile_id):
+def download_profile(url, profile_id, *, user_agent=None, options=None):
     parts = urllib.parse.urlsplit(url)
     if (parts.scheme, parts.netloc) != ("https", urllib.parse.urlsplit(BASE).netloc) or parts.query or parts.fragment:
         raise RuntimeError("IMPORT_URL_INVALID")
     if not re.fullmatch(rf"/api/flclash/import/{profile_id}/[A-Za-z0-9_-]{{43}}/profile.yaml", parts.path):
         raise RuntimeError("IMPORT_URL_INVALID")
+    if options:
+        url = parts._replace(query=urllib.parse.urlencode(options)).geturl()
+    request = urllib.request.Request(url, headers={"User-Agent": user_agent} if user_agent else {})
     http = urllib.request.build_opener(NoRedirect())
     try:
-        with http.open(url, timeout=15) as response:
+        with http.open(request, timeout=15) as response:
             if response.headers.get_content_type() != "application/yaml":
                 raise RuntimeError("IMPORT_CONTENT_TYPE_INVALID")
             return json.loads(response.read(262145))
     except urllib.error.HTTPError as error:
         raise RuntimeError(f"IMPORT_HTTP_{error.code}") from None
+
+
+def verify_download_variants(url, profile_id, standard):
+    expected = copy.deepcopy(standard)
+    rules = [
+        f'AND,((IN-TYPE,TUN),(NETWORK,UDP),(IP-CIDR,{node["server"]}/32,no-resolve),'
+        f'(DST-PORT,{node["port"]}),(PROCESS-NAME,com.follow.clash)),DIRECT'
+        for node in standard["proxies"]
+    ]
+    expected["rules"] = rules + standard["rules"]
+    if download_profile(url, profile_id, user_agent=ANDROID_USER_AGENT) != expected:
+        raise RuntimeError("ISSUED_ANDROID_COMPATIBILITY_PROFILE_UNEXPECTED")
+    print("PRODUCTION_FLCLASH_ANDROID_0896_PROFILE=PASS", flush=True)
+
+    split = download_profile(url, profile_id, options={"routing": "cn-direct"})
+    policy = split["dns"].pop("nameserver-policy")
+    domains = [suffix[2:] for suffix in policy if suffix.startswith("+.")]
+    if len(domains) != len(policy) or split["rules"] != [
+        f"DOMAIN-SUFFIX,{domain},DIRECT" for domain in domains
+    ] + standard["rules"] or not {"baidu.com", "bilibili.com", "taobao.com"} <= set(domains):
+        raise RuntimeError("ISSUED_SPLIT_DOMAIN_RULES_UNEXPECTED")
+    if any(value != ["udp://223.5.5.5#DIRECT", "udp://119.29.29.29#DIRECT"] for value in policy.values()):
+        raise RuntimeError("ISSUED_SPLIT_DNS_POLICY_UNEXPECTED")
+    split["rules"] = standard["rules"]
+    if split != standard:
+        raise RuntimeError("ISSUED_SPLIT_PROFILE_CHANGED_UNRELATED_SETTINGS")
+    print("PRODUCTION_FLCLASH_OPT_IN_SPLIT_PROFILE=PASS", flush=True)
+
+    alternate = download_profile(url, profile_id, options={"udp": "8443"})
+    expected = copy.deepcopy(standard)
+    if len(standard["proxies"]) == 1:
+        expected["proxies"][0]["port"] = 8443
+    if alternate != expected:
+        raise RuntimeError("ISSUED_ALTERNATE_UDP_PROFILE_UNEXPECTED")
+    return alternate if len(standard["proxies"]) == 1 else None
 
 
 def probe_account(admin, account_id, expected_exit, listen_port):
@@ -88,10 +127,16 @@ def probe_account(admin, account_id, expected_exit, listen_port):
         exits = {node["server"] for node in nodes}
         if expected_exit not in exits or any(ipaddress.ip_address(address).version != 4 for address in exits):
             raise RuntimeError("ISSUED_UDP_ENDPOINT_INVALID")
+        doh = ["https://1.1.1.1/dns-query", "https://dns.google/dns-query"]
+        if (profile["rules"] != ["MATCH,Proxy UDP"] or profile["dns"]["nameserver"] != doh
+            or any(node["dns"] != doh for node in nodes)):
+            raise RuntimeError("ISSUED_FLCLASH_DEFAULT_DNS_OR_ROUTING_UNEXPECTED")
+        alternate = verify_download_variants(url, profile_id, profile)
         print(f"PRODUCTION_FLCLASH_IMPORT=PASS;UDP_PORT={listen_port}", flush=True)
         profile["tun"]["enable"] = False
         binary = str(Path(sys.argv[1]).resolve())
-        if not probe(binary, profile, {expected_exit}, "2603:c020:c015:8100::10"):
+        probe_args = {expected_exit}, "2603:c020:c015:8100::10"
+        if not probe(binary, profile, *probe_args, scenario="UDP51820"):
             raise RuntimeError("ISSUED_PROFILE_PROXY_FAILED")
         for _ in range(8):
             profiles = admin.api("/api/flclash")["profiles"]
@@ -105,12 +150,22 @@ def probe_account(admin, account_id, expected_exit, listen_port):
         if os.environ.get("TEST_FLCLASH_WINDOWS_TUN") == "1":
             if not probe_tun(binary, copy.deepcopy(profile), expected_exit):
                 raise RuntimeError("ISSUED_PROFILE_WINDOWS_TUN_FAILED")
-            alternate = copy.deepcopy(profile)
-            alternate_node, = (node for node in alternate["proxies"] if node["server"] == expected_exit)
-            alternate_node["port"] = 8443
-            if not probe(binary, alternate, {expected_exit}, "2603:c020:c015:8100::10"):
+        if alternate is not None:
+            alternate["tun"]["enable"] = False
+            if not probe(binary, alternate, *probe_args, scenario="UDP8443"):
                 raise RuntimeError("ISSUED_PROFILE_ALTERNATE_PORT_FAILED")
-            print("WINDOWS_ALTERNATE_PORT_8443=PASS", flush=True)
+            print("PRODUCTION_FLCLASH_ISSUED_UDP8443=PASS", flush=True)
+        # Replace only the temporary profile's first resolver with an
+        # unreachable local destination. Retain issued hosts and TLS behavior.
+        backup = copy.deepcopy(profile)
+        resolvers = ["https://127.0.0.1:1/dns-query", doh[1]]
+        backup["dns"]["nameserver"] = resolvers
+        backup["dns"]["proxy-server-nameserver"] = resolvers
+        for node in backup["proxies"]:
+            node["dns"] = resolvers
+        if not probe(binary, backup, *probe_args, scenario="DOH_SECONDARY"):
+            raise RuntimeError("ISSUED_PROFILE_SECONDARY_DOH_FAILED")
+        print("PRODUCTION_FLCLASH_SECONDARY_DOH=PASS", flush=True)
     finally:
         if admin.api(path, {"action": "revoke"}).get("deleted") is not True:
             raise RuntimeError("CI_FLCLASH_PROFILE_RETIREMENT_UNCONFIRMED")
@@ -118,6 +173,9 @@ def probe_account(admin, account_id, expected_exit, listen_port):
 
 
 def main():
+    if (os.environ.get("GITHUB_ACTIONS"), os.environ.get("RUNNER_ENVIRONMENT"),
+        os.environ.get("GITHUB_REF")) != ("true", "github-hosted", "refs/heads/main"):
+        raise RuntimeError("MAIN_DISPOSABLE_CLOUD_REQUIRED")
     admin = Admin()
     username = "ci-flclash-" + uuid.uuid4().hex
     state = admin.api("/api/control")

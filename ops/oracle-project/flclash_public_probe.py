@@ -1,5 +1,9 @@
 """Temporarily measure non-WireGuard QUIC on the existing permitted UDP 8443."""
 
+from contextlib import ExitStack, contextmanager
+import hashlib
+import hmac
+import http.server
 import importlib.util
 import ipaddress
 import json
@@ -13,6 +17,7 @@ import signal
 import socket
 import stat
 import sys
+import threading
 import time
 
 
@@ -25,6 +30,115 @@ firewall = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(firewall)
 PORT = 8443
 RUNTIME_LIMIT = 95
+LOCAL_BYTES = 16 * 1024 * 1024
+
+
+class LocalReceiver(http.server.BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(22)
+
+    def reply(self, status, body=b''):
+        self.send_response(status)
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Content-Type', 'application/octet-stream')
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def authenticated(self):
+        if hmac.compare_digest(self.headers.get('X-FlClash-Probe', ''), self.server.token):
+            return True
+        self.reply(403)
+        return False
+
+    def claim(self, direction):
+        if not re.fullmatch(f'/{direction}/[0-3]', self.path):
+            self.reply(404)
+            return False
+        with self.server.lock:
+            duplicate = self.path in self.server.claimed
+            self.server.claimed.add(self.path)
+        if duplicate:
+            self.reply(409)
+        return not duplicate
+
+    def do_GET(self):
+        try:
+            if not self.authenticated():
+                return
+            if self.path == '/ready':
+                self.reply(200, b'ok')
+            elif self.claim('download'):
+                self.reply(200, self.server.payload)
+        except OSError:
+            pass  # The bounded client may terminate an incomplete transfer.
+
+    def do_POST(self):
+        try:
+            if not self.authenticated():
+                return
+            if self.headers.get('Content-Length') != str(LOCAL_BYTES):
+                self.reply(400)
+                return
+            if not self.claim('upload'):
+                return
+            digest = hashlib.sha256()
+            remaining = LOCAL_BYTES
+            while remaining:
+                part = self.rfile.read(min(remaining, 256 * 1024))
+                if not part:
+                    self.reply(400)
+                    return
+                digest.update(part)
+                remaining -= len(part)
+            self.reply(204 if digest.digest() == self.server.digest else 400)
+        except OSError:
+            pass
+
+    def log_message(self, *args):
+        pass
+
+
+@contextmanager
+def receiver():
+    with http.server.ThreadingHTTPServer(('127.0.0.1', 0), LocalReceiver) as service:
+        service.token = secrets.token_urlsafe(32)
+        service.payload = hashlib.shake_256(service.token.encode('ascii')).digest(LOCAL_BYTES)
+        service.digest = hashlib.sha256(service.payload).digest()
+        service.claimed = set()
+        service.lock = threading.Lock()
+        server = threading.Thread(target=service.serve_forever, kwargs={'poll_interval': .1}, daemon=True)
+        server.start()
+        try:
+            yield service
+        finally:
+            service.shutdown()
+            server.join(timeout=2)
+
+
+def observe_counters():
+    path = SCRIPT.parents[2] / 'ops/tailscale/deploy/performance.py'
+    spec = importlib.util.spec_from_file_location('public_probe_performance', path)
+    performance = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(performance)
+    return {'started': time.monotonic(), 'performance': performance,
+            'udp': performance.udp_counters(), 'nic': performance.nic_counters('enp0s6'),
+            'queues': [row for row in performance.queues('enp0s6') if row['root']]}
+
+
+def counter_deltas(before):
+    performance = before['performance']
+    after = [row for row in performance.queues('enp0s6') if row['root']]
+    old = before['queues']
+    queue = {}
+    if len(old) == len(after) == 1 and old[0]['kind'] == after[0]['kind']:
+        queue = performance.delta(old[0], {key: value for key, value in after[0].items()
+                                          if key in ('drops', 'overlimits', 'requeues')})
+    return {'status': 'STATS', 'scope': 'host_aggregate', 'seconds': round(time.monotonic() - before['started'], 3),
+            'udp': performance.delta(before['udp'], performance.udp_counters()),
+            'nic': performance.delta(before['nic'], performance.nic_counters('enp0s6')),
+            'qdisc': queue}
 
 
 def scope():
@@ -87,7 +201,9 @@ def install_rules(unit, lease, private, source):
 
 
 def serve(value):
-    if not isinstance(value, dict) or set(value) != {'direct_source', 'password'}:
+    local_origin = isinstance(value, dict) and value.get('local_receiver') is True
+    fields = {'direct_source', 'password', 'local_receiver'} if local_origin else {'direct_source', 'password'}
+    if not isinstance(value, dict) or set(value) != fields:
         raise ValueError('PUBLIC_RELAY_REQUEST_INVALID')
     source = ipaddress.IPv4Address(value['direct_source'])
     if not source.is_global or not re.fullmatch(r'[A-Za-z0-9_-]{43}', value['password']):
@@ -100,7 +216,7 @@ def serve(value):
     executable_directory = Path('/opt') / unit
     watchdog = unit + '-cleanup'
     deadline = time.monotonic() + RUNTIME_LIMIT - 5
-    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as lock:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as lock, ExitStack() as local:
         lock.bind('\0' + lab.PREFIX + 'lock')
         lab.run(['systemd-run', '--quiet', '--collect', '--unit=' + watchdog, f'--on-active={RUNTIME_LIMIT}s',
                  '--timer-property=AccuracySec=1s', '--property=Type=oneshot', '--property=TimeoutStartSec=30s',
@@ -112,15 +228,26 @@ def serve(value):
             executable_directory.mkdir()
             (executable_directory / 'probe-owner').write_text(token)
             executable_directory.chmod(0o711)
+            sink = local.enter_context(receiver()) if local_origin else None
+            origins = (('127.0.0.1', sink.server_port),) if sink is not None else lab.ORIGINS
             executable, config, pin, credentials = lab.stage(
-                directory, unit, value['password'], executable_directory=executable_directory,
+                directory, unit, value['password'], executable_directory=executable_directory, origins=origins,
             )
             if scope() != (private, public):
                 raise RuntimeError('PUBLIC_RELAY_SCOPE_CHANGED')
             install_rules(unit, lease, private, str(source))
-            lab.start_service(directory, unit, executable, config, credentials, private, str(source), port=PORT)
-            print(json.dumps({'status': 'READY', 'gateway': public, 'port': PORT, 'fingerprint': pin}), flush=True)
-            if lab.stdin_line(deadline, 4) not in (None, b'', b'STOP'):
+            lab.start_service(directory, unit, executable, config, credentials, private, str(source),
+                              port=PORT, origins=origins)
+            ready = {'status': 'READY', 'gateway': public, 'port': PORT, 'fingerprint': pin}
+            if sink is not None:
+                ready.update(receiver_port=sink.server_port, receiver_token=sink.token, receiver_bytes=LOCAL_BYTES)
+                before = observe_counters()
+            print(json.dumps(ready), flush=True)
+            action = lab.stdin_line(deadline, 5)
+            if action == b'STATS' and sink is not None:
+                print(json.dumps(counter_deltas(before)), flush=True)
+                action = lab.stdin_line(deadline, 4)
+            if action not in (None, b'', b'STOP'):
                 raise ValueError('PUBLIC_RELAY_STOP_INVALID')
         finally:
             for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):

@@ -214,7 +214,7 @@ def temporary_names(token):
     return ROOT / name, name, 'opxrl' + token
 
 
-def stage(directory, unit, password, *, executable_directory=None):
+def stage(directory, unit, password, *, executable_directory=None, origins=ORIGINS):
     archive = directory / 'mihomo.gz'
     executable = (executable_directory or directory) / 'mihomo'
     run(['curl', '-q', '--fail', '--silent', '--show-error', '--location', '--max-redirs', '3',
@@ -244,7 +244,7 @@ def stage(directory, unit, password, *, executable_directory=None):
                        'users': {'disposable': password}, 'certificate': certificate_pem,
                        'private-key': key.read_text()}],
         'rules': [f'AND,((NETWORK,TCP),(IP-CIDR,{address}/32,no-resolve),(DST-PORT,{port})),DIRECT'
-                  for address, port in ORIGINS] + ['MATCH,REJECT'],
+                  for address, port in origins] + ['MATCH,REJECT'],
     }
     return executable, config, fingerprint, credentials
 
@@ -296,7 +296,7 @@ def verify_service_network_filter(unit):
         os.close(descriptor)
 
 
-def start_service(directory, unit, executable, config, credentials, gateway, source, *, port=PORT):
+def start_service(directory, unit, executable, config, credentials, gateway, source, *, port=PORT, origins=ORIGINS):
     config['listeners'][0]['listen'] = gateway
     config['listeners'][0]['port'] = port
     config_file = directory / 'relay.json'
@@ -316,7 +316,7 @@ def start_service(directory, unit, executable, config, credentials, gateway, sou
         'ProtectSystem=strict', 'ProtectHome=yes', 'ProtectKernelTunables=yes', 'ProtectKernelModules=yes',
         f'ReadWritePaths={engine_log}',
         'ProtectControlGroups=yes', 'CapabilityBoundingSet=', 'RestrictAddressFamilies=AF_UNIX AF_INET',
-        'IPAddressDeny=any', 'IPAddressAllow=' + ' '.join(ip + '/32' for ip in (source, *(ip for ip, _ in ORIGINS))),
+        'IPAddressDeny=any', 'IPAddressAllow=' + ' '.join(ip + '/32' for ip in (source, *(ip for ip, _ in origins))),
         'MemoryMax=256M', 'TasksMax=64', 'UMask=0077', 'LimitFSIZE=1048576',
         'KillMode=control-group', 'TimeoutStopSec=4s', f'RuntimeMaxSec={MAX_SECONDS - 5}s',
         'StandardInput=null', f'StandardOutput=append:{engine_log}', f'StandardError=append:{engine_log}',

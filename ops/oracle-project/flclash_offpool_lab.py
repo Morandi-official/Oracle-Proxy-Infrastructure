@@ -1,6 +1,7 @@
 """A short Oracle speed test on the existing listener with one isolated /32."""
 
 from contextlib import closing
+import fcntl
 import importlib.util
 import ipaddress
 import json
@@ -149,7 +150,7 @@ def remove_peer_and_route(public_key):
         lab.run(['ip', '-4', 'route', 'del', HOST_ROUTE, 'dev', 'wg0', 'proto', str(ROUTE_PROTOCOL)])
 
 
-def cleanup(token):
+def cleanup_locked(token):
     directory, unit, lease_set = lab.temporary_names(token)
     receipt = directory / 'offpool.json'
     if not receipt.exists():
@@ -172,6 +173,20 @@ def cleanup(token):
         if row[:2] == ['-A', 'INPUT'] and unit in row:
             lab.run([*prefix, '-D', 'INPUT', *row[2:]])
     lab.clean(token)
+
+
+def cleanup(token):
+    directory, _, _ = lab.temporary_names(token)
+    try:
+        descriptor = os.open(directory / 'offpool-cleanup.lock', os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+    except FileNotFoundError:
+        lab.clean(token)
+        return
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        cleanup_locked(token)
+    finally:
+        os.close(descriptor)
 
 
 def staging(request):
@@ -207,8 +222,15 @@ def staging(request):
             print(json.dumps({'status': 'READY', 'client': str(SOURCE), 'endpoint': endpoint,
                               'wireguard_public_key': server_key, 'gateway': gateway,
                               'port': lab.PORT, 'fingerprint': pin}), flush=True)
-            if lab.stdin_line(deadline, 4) not in (None, b'', b'STOP'):
-                raise ValueError('OFFPOOL_STOP_INVALID')
+            for _ in range(10):
+                command = lab.stdin_line(deadline, 5)
+                if command in (None, b'', b'STOP'):
+                    break
+                if command != b'STATS':
+                    raise ValueError('OFFPOOL_COMMAND_INVALID')
+                rows = lab.run(['wg', 'show', 'wg0', 'transfer']).stdout.splitlines()
+                rx, tx = next(line.split()[1:] for line in rows if line.split()[0] == public)
+                print(json.dumps({'status': 'STATS', 'rx': int(rx), 'tx': int(tx)}), flush=True)
         finally:
             for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
                 signal.signal(sig, signal.SIG_IGN)

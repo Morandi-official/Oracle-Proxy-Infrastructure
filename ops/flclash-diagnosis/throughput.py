@@ -45,10 +45,10 @@ def verify_exit(address, route, expected=None):
     return observed
 
 
-def transfer(address, route, *, upload):
+def transfer(address, route, *, upload, limit_rate="8M"):
     expected = UPLOAD if upload else DOWNLOAD
     tail = [
-        "--limit-rate", "8M", "--max-time", "20", "--write-out", "%{json}", "--output", os.devnull,
+        "--limit-rate", limit_rate, "--max-time", "20", "--write-out", "%{json}", "--output", os.devnull,
     ]
     if upload:
         tail += [

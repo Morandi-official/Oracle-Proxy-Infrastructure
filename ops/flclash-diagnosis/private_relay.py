@@ -39,13 +39,12 @@ def verify_capacity(command):
 
 
 @contextmanager
-def relay(command, account_id, peer_key, password):
+def relay(command, request):
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           text=True) as child:
         ready = False
         try:
-            print(json.dumps({"account_id": account_id, "peer_public_key": peer_key, "password": password}),
-                  file=child.stdin, flush=True)
+            print(json.dumps(request), file=child.stdin, flush=True)
             if not select.select([child.stdout], [], [], 100)[0]:
                 raise RuntimeError("PRIVATE_RELAY_START_TIMEOUT")
             row = child.stdout.readline(2048)
@@ -60,7 +59,7 @@ def relay(command, account_id, peer_key, password):
                     print(row, end="", flush=True)
                 raise RuntimeError("PRIVATE_RELAY_READINESS_UNVERIFIED") from None
             ready = True
-            yield receipt
+            yield receipt, child
         finally:
             child.stdin.close()
             try:
@@ -120,7 +119,8 @@ def measure(admin, account_id, expected_exit, listen_port):
                                              stderr=subprocess.DEVNULL, timeout=5).strip()
         password = secrets.token_urlsafe(32)
         variants = {}
-        with relay(gateway_command, account_id, public_key, password) as receipt:
+        request = {"account_id": account_id, "peer_public_key": public_key, "password": password}
+        with relay(gateway_command, request) as (receipt, _):
             nested = profile_through_relay(baseline, password, receipt)
             for index, arms in enumerate(((baseline, nested), (nested, baseline)), 1):
                 for profile in arms:

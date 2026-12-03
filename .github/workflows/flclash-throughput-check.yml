@@ -12,7 +12,7 @@ on:
       origin:
         description: Fixed speed-test origin
         type: choice
-        options: [giant, clouvider, private-relay]
+        options: [giant, clouvider, private-relay, private-offpool]
         default: giant
 permissions:
   contents: read
@@ -50,7 +50,7 @@ jobs:
           git apply --unidiff-zero "$GITHUB_WORKSPACE/ops/flclash-diagnosis/flclash-0896-headless-listeners.patch"
           go build -mod=readonly -tags with_gvisor -trimpath -o "$RUNNER_TEMP/flclash-0896-core" .
       - name: Compare direct service and serial issued profile variants
-        if: inputs.origin != 'private-relay'
+        if: inputs.origin != 'private-relay' && inputs.origin != 'private-offpool'
         env:
           ADMIN_LOCAL_ACCEPTANCE_USERNAME: ${{ secrets.ORACLE_ADMIN_LOCAL_USERNAME }}
           ADMIN_LOCAL_ACCEPTANCE_PASSWORD: ${{ secrets.ORACLE_ADMIN_LOCAL_PASSWORD }}
@@ -62,14 +62,15 @@ jobs:
             *) exit 2 ;;
           esac
           python3 "ops/flclash-diagnosis/$benchmark.py" "$RUNNER_TEMP/flclash-0896-core"
-      - name: Compare the issued profile and disposable private relay on Giant
-        if: github.ref == 'refs/heads/main' && inputs.origin == 'private-relay'
+      - name: Compare WireGuard and the disposable private relay
+        if: github.ref == 'refs/heads/main' && (inputs.origin == 'private-relay' || inputs.origin == 'private-offpool')
         shell: bash
         env:
-          ADMIN_LOCAL_ACCEPTANCE_USERNAME: ${{ secrets.ORACLE_ADMIN_LOCAL_USERNAME }}
-          ADMIN_LOCAL_ACCEPTANCE_PASSWORD: ${{ secrets.ORACLE_ADMIN_LOCAL_PASSWORD }}
+          ADMIN_LOCAL_ACCEPTANCE_USERNAME: ${{ inputs.origin == 'private-relay' && secrets.ORACLE_ADMIN_LOCAL_USERNAME || '' }}
+          ADMIN_LOCAL_ACCEPTANCE_PASSWORD: ${{ inputs.origin == 'private-relay' && secrets.ORACLE_ADMIN_LOCAL_PASSWORD || '' }}
           CI_KEY: ${{ secrets.ORACLE_CI_OPS_KEY }}
           KNOWN_HOSTS: ${{ secrets.ORACLE_CI_KNOWN_HOSTS }}
+          BENCHMARK_ORIGIN: ${{ inputs.origin }}
         run: |
           set -euo pipefail
           sudo apt-get update -qq
@@ -87,5 +88,10 @@ jobs:
             -o HostKeyAlias=152.67.156.100)
           source ops/network/select_ssh_endpoint.sh
           select_proxy_ssh_endpoint oracle-project-ci "logs $GITHUB_SHA" "${SSH[@]}"
-          python3 ops/flclash-diagnosis/private_relay.py "$RUNNER_TEMP/flclash-0896-core" \
+          case "$BENCHMARK_ORIGIN" in
+            private-relay) benchmark=private_relay ;;
+            private-offpool) benchmark=offpool_throughput ;;
+            *) exit 2 ;;
+          esac
+          python3 "ops/flclash-diagnosis/$benchmark.py" "$RUNNER_TEMP/flclash-0896-core" \
             "${SSH[@]}" "$PROXY_SSH_TARGET" "preflight $GITHUB_SHA"

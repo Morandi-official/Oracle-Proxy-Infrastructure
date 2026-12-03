@@ -1,0 +1,99 @@
+"""Compare the stock engine on an isolated Oracle peer without allocating a subscription."""
+
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import ipaddress
+import json
+from pathlib import Path
+import re
+import secrets
+import select
+import subprocess
+import sys
+import time
+
+from ci_mtu import render_config
+from private_relay import profile_through_relay, relay
+from throughput import DIRECT, HOST, PROXY, running_core, transfer, verify_exit
+from giant import public_address
+
+
+STREAMS = 4
+ADDRESS = ipaddress.IPv4Address('5.180.211.133')
+TEST_IP = '10.254.254.254'
+
+
+def wave(address, route, *, upload):
+    started = time.monotonic()
+    with ThreadPoolExecutor(STREAMS) as executor:
+        pending = [executor.submit(transfer, address, route, upload=upload, limit_rate='3M')
+                   for _ in range(STREAMS)]
+        rows = [test.result() for test in pending]
+    seconds = time.monotonic() - started
+    complete = all(row['status'] == 'complete' for row in rows)
+    size = sum(row['bytes'] for row in rows)
+    return {'completed': complete, 'bytes': size, 'elapsed_ms': round(seconds * 1000),
+            'mbps': round(size * 8 / seconds / 1e6, 2) if complete else None, 'streams': rows}
+
+
+def sample(address, route):
+    return {'download': wave(address, route, upload=False), 'upload': wave(address, route, upload=True)}
+
+
+def snapshot(child):
+    child.stdin.write('STATS\n')
+    child.stdin.flush()
+    if not select.select([child.stdout], [], [], 8)[0]:
+        raise RuntimeError('OFFPOOL_STATS_TIMED_OUT')
+    result = json.loads(child.stdout.readline(1024))
+    if result['status'] != 'STATS' or any(type(result[key]) is not int or result[key] < 0 for key in ('rx', 'tx')):
+        raise RuntimeError('OFFPOOL_STATS_INVALID')
+    return result
+
+
+def measure(binary, command):
+    catalog = json.loads((Path(__file__).resolve().parents[2] / 'ops/network/endpoints.json').read_bytes())
+    expected = catalog['primary']['public_ipv4']
+    if public_address(HOST, 443) != ADDRESS:
+        raise RuntimeError('OFFPOOL_FIXED_TEST_ORIGIN_CHANGED')
+    if str(verify_exit(ADDRESS, DIRECT)) == expected:
+        raise RuntimeError('OFFPOOL_CLIENT_DIRECT_ROUTE_NOT_INDEPENDENT')
+    print('OFFPOOL_CLOUVIDER_DIRECT=' + json.dumps(sample(ADDRESS, DIRECT)), flush=True)
+    private = subprocess.check_output(['wg', 'genkey'], text=True, timeout=5).strip()
+    public = subprocess.check_output(['wg', 'pubkey'], input=private + '\n', text=True, timeout=5).strip()
+    password = secrets.token_urlsafe(32)
+    with relay(command, {'peer_public_key': public, 'password': password}) as (receipt, child):
+        if (receipt['client'] != TEST_IP or receipt['endpoint'] != expected
+                or len(base64.b64decode(receipt['wireguard_public_key'], validate=True)) != 32):
+            raise RuntimeError('OFFPOOL_RELAY_IDENTITY_UNVERIFIED')
+        original = render_config(receipt['wireguard_public_key'], private)
+        node, = original['proxies']
+        node.update(ip=TEST_IP, server=expected)
+        nested = profile_through_relay(original, password, receipt)
+        for index, profiles in enumerate(((original, nested), (nested, original)), 1):
+            for profile in profiles:
+                before = snapshot(child)
+                with running_core(binary, profile):
+                    verify_exit(ADDRESS, PROXY, expected)
+                    result = sample(ADDRESS, PROXY)
+                after = snapshot(child)
+                deltas = {key: after[key] - before[key] for key in ('rx', 'tx')}
+                if min(deltas.values()) <= 0:
+                    raise RuntimeError('OFFPOOL_PEER_TRANSFER_NOT_OBSERVED')
+                arm = 'nested' if profile is nested else 'wireguard'
+                print('OFFPOOL_CLOUVIDER_SAMPLE=' + json.dumps({
+                    'round': index, 'arm': arm, 'peer_bytes': deltas, **result,
+                }), flush=True)
+
+
+if __name__ == '__main__':
+    try:
+        if len(sys.argv) < 4 or not re.fullmatch(r'preflight [a-f0-9]{40}', sys.argv[-1]):
+            raise RuntimeError('OFFPOOL_PINNED_PREFLIGHT_REQUIRED')
+        measure(str(Path(sys.argv[1]).resolve()), sys.argv[2:])
+    except Exception as error:
+        code = str(error)
+        if not isinstance(error, RuntimeError) or not re.fullmatch(r'[A-Z0-9_]{1,90}', code):
+            code = type(error).__name__
+        print('OFFPOOL_SPEED_ERROR=' + code, flush=True)
+        sys.exit(1)

@@ -234,14 +234,15 @@ def stage(directory, unit, password, *, executable_directory=None):
     run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes',
          '-days', '1', '-keyout', str(key), '-out', str(certificate), '-subj', '/CN=' + SERVER_NAME,
          '-addext', 'subjectAltName=DNS:' + SERVER_NAME])
-    fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(certificate.read_text())).hexdigest()
+    certificate_pem = certificate.read_text()
+    fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(certificate_pem)).hexdigest()
     credentials = Path('/run/credentials') / (unit + '.service')
     config = {
         'mode': 'rule', 'log-level': 'error', 'allow-lan': False, 'ipv6': False,
         'tun': {'enable': False}, 'dns': {'enable': False}, 'external-controller': '',
         'listeners': [{'name': 'private-relay', 'type': 'hysteria2', 'listen': '', 'port': PORT,
-                       'users': {'disposable': password}, 'certificate': str(credentials / certificate.name),
-                       'private-key': str(credentials / key.name)}],
+                       'users': {'disposable': password}, 'certificate': certificate_pem,
+                       'private-key': key.read_text()}],
         'rules': [f'AND,((NETWORK,TCP),(IP-CIDR,{address}/32,no-resolve),(DST-PORT,{port})),DIRECT'
                   for address, port in ORIGINS] + ['MATCH,REJECT'],
     }
@@ -299,6 +300,8 @@ def start_service(directory, unit, executable, config, credentials, gateway, sou
     config['listeners'][0]['listen'] = gateway
     config_file = directory / 'relay.json'
     config_file.write_text(json.dumps(config))
+    engine_log = directory / 'engine.log'
+    engine_log.touch(mode=0o600, exist_ok=False)
     # Configuration, credentials and the temporary home are accessible only in the service.
     user = 'opxrelay-' + unit[len(PREFIX):]
     try:
@@ -310,12 +313,13 @@ def start_service(directory, unit, executable, config, credentials, gateway, sou
     properties = [
         'DynamicUser=yes', 'User=' + user, 'NoNewPrivileges=yes', 'PrivateTmp=yes', 'PrivateDevices=yes',
         'ProtectSystem=strict', 'ProtectHome=yes', 'ProtectKernelTunables=yes', 'ProtectKernelModules=yes',
+        f'ReadWritePaths={engine_log}',
         'ProtectControlGroups=yes', 'CapabilityBoundingSet=', 'RestrictAddressFamilies=AF_UNIX AF_INET',
         'IPAddressDeny=any', 'IPAddressAllow=' + ' '.join(ip + '/32' for ip in (source, *(ip for ip, _ in ORIGINS))),
-        'MemoryMax=256M', 'TasksMax=64', 'UMask=0077',
+        'MemoryMax=256M', 'TasksMax=64', 'UMask=0077', 'LimitFSIZE=1048576',
         'KillMode=control-group', 'TimeoutStopSec=4s', f'RuntimeMaxSec={MAX_SECONDS - 5}s',
-        'StandardInput=null', 'StandardOutput=null', 'StandardError=null',
-        *(f'LoadCredential={name}:{directory / name}' for name in ('relay.json', 'relay.crt', 'relay.key')),
+        'StandardInput=null', f'StandardOutput=append:{engine_log}', f'StandardError=append:{engine_log}',
+        f'LoadCredential=relay.json:{config_file}',
     ]
     run(['systemd-run', '--quiet', '--collect', '--unit=' + unit,
          *('--property=' + item for item in properties), str(executable),
@@ -332,6 +336,21 @@ def start_service(directory, unit, executable, config, credentials, gateway, sou
                 verify_service_network_filter(unit)
                 return
         time.sleep(0.15)
+    status = run(['systemctl', 'show', '-p', 'ActiveState', '-p', 'Result', '-p', 'ExecMainStatus', unit]).stdout
+    properties = dict(line.split('=', 1) for line in status.splitlines() if '=' in line)
+    code = properties.get('ExecMainStatus', '0')
+    state = properties.get('ActiveState', 'unknown').upper()
+    diagnostic = engine_log.read_text(errors='replace').lower()
+    for category, phrases in {
+        'CONFIG': ('parse config error', 'initial configuration error'),
+        'BIND': ('bind:', 'cannot assign requested address', 'address already in use'),
+        'READ': ('permission denied', 'no such file or directory'),
+        'PANIC': ('panic:', 'fatal error:'),
+    }.items():
+        if any(phrase in diagnostic for phrase in phrases):
+            raise RuntimeError('RELAY_ENGINE_' + category)
+    if re.fullmatch(r'[A-Z]{1,16}', state) and re.fullmatch(r'\d{1,4}', code):
+        raise RuntimeError(f'RELAY_LISTENER_{state}_EXIT_{code}_SOCKETS_{min(len(socket_rows()), 9)}')
     raise RuntimeError('RELAY_PRIVATE_LISTENER_UNVERIFIED')
 
 

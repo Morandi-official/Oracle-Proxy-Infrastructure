@@ -1,0 +1,59 @@
+name: Isolated FlClash high-latency transport A/B
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/flclash-high-latency-lab.yml'
+      - 'ops/flclash-diagnosis/ci_high_latency.py'
+      - 'ops/flclash-diagnosis/ci_mtu.py'
+      - 'ops/flclash-diagnosis/flclash-0896-headless-listeners.patch'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/flclash-high-latency-lab.yml'
+      - 'ops/flclash-diagnosis/ci_high_latency.py'
+      - 'ops/flclash-diagnosis/ci_mtu.py'
+      - 'ops/flclash-diagnosis/flclash-0896-headless-listeners.patch'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ipv4-loss-control:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 17
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: chen08209/FlClash
+          ref: e2f678909dd9738015a5c032a8e25288ed79d4f1
+          path: stock-flclash
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: chen08209/Clash.Meta
+          ref: 0f7f05adff5e2c49775a112dcfe05a6aa36fda0c
+          path: stock-core
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.4'
+          cache-dependency-path: stock-core/go.sum
+      - name: Build the egress engine locked by stock FlClash v0.8.96
+        shell: bash
+        run: |
+          set -euo pipefail
+          source="$GITHUB_WORKSPACE/stock-core"
+          test "$(git -C stock-flclash ls-tree HEAD core/Clash.Meta | awk '{print $3}')" = '0f7f05adff5e2c49775a112dcfe05a6aa36fda0c'
+          test "$(git -C "$source" rev-parse HEAD)" = '0f7f05adff5e2c49775a112dcfe05a6aa36fda0c'
+          git -C "$source" apply --unidiff-zero "$GITHUB_WORKSPACE/ops/flclash-diagnosis/flclash-0896-headless-listeners.patch"
+          git -C "$source" diff --stat
+          cd "$source"
+          CGO_ENABLED=0 go build -mod=readonly -tags with_gvisor -trimpath -o "$RUNNER_TEMP/flclash-0896-lab" .
+      - name: Install disposable namespace dependencies
+        run: sudo apt-get update && sudo apt-get install -y wireguard-tools ethtool
+      - name: Compare WireGuard and Hysteria2 with matched delay and controlled loss
+        run: sudo env ORACLE_FLCLASH_DISPOSABLE_CI=1 unshare -n python3 -B ops/flclash-diagnosis/ci_high_latency.py "$RUNNER_TEMP/flclash-0896-lab"

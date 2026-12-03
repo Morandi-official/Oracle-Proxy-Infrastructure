@@ -37,16 +37,21 @@ const (
 	targetAddress  = targetIP + ":18090"
 	downloadSize   = 4 << 20
 	uploadSize     = 1 << 20
-	maxRequests    = 16 // Per direction, including unsuccessful attempts.
+	udpReceiveSize = 7 << 20 // Matches wireguard-go's Windows standard socket setup.
+	maxRequests    = 16      // Per direction, including unsuccessful attempts.
 	fixtureTimeout = 8 * time.Minute
 )
 
 // A zero-port bind reserves an ephemeral port atomically on loopback. The
 // default WireGuard bind listens on every interface, including IPv6.
 type loopbackBind struct {
-	mu   sync.Mutex
-	sock *net.UDPConn
-	port uint16
+	mu            sync.Mutex
+	sock          *net.UDPConn
+	port          uint16
+	receiveBuffer atomic.Int64
+	datagrams     atomic.Uint64
+	received      atomic.Uint64
+	readErrors    atomic.Uint64
 }
 
 func (b *loopbackBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
@@ -59,17 +64,30 @@ func (b *loopbackBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	if err := sock.SetReadBuffer(1 << 20); err != nil {
+	if err := sock.SetReadBuffer(udpReceiveSize); err != nil {
 		sock.Close()
 		return nil, 0, err
+	}
+	b.receiveBuffer.Store(-1)
+	if raw, err := sock.SyscallConn(); err == nil {
+		_ = raw.Control(func(fd uintptr) {
+			if size, err := receiveBufferSize(fd); err == nil {
+				b.receiveBuffer.Store(int64(size))
+			}
+		})
 	}
 	b.sock = sock
 	b.port = sock.LocalAddr().(*net.UDPAddr).AddrPort().Port()
 	receive := func(packets [][]byte, sizes []int, endpoints []conn.Endpoint) (int, error) {
 		size, addr, err := sock.ReadFromUDPAddrPort(packets[0])
 		if err != nil {
+			if !errors.Is(err, net.ErrClosed) {
+				b.readErrors.Add(1)
+			}
 			return 0, err
 		}
+		b.datagrams.Add(1)
+		b.received.Add(uint64(size))
 		sizes[0] = size
 		endpoints[0] = &conn.StdNetEndpoint{AddrPort: addr}
 		return 1, nil
@@ -229,7 +247,12 @@ func run(profilePath, readyPath string) error {
 			"upload_declared_bytes": bench.uploadDeclared.Load(), "upload_stream_bytes": bench.uploadStream.Load(),
 			"upload_acks":       bench.uploadAcks.Load(),
 			"subscription_hits": subscriptionHits.Load(), "subscription_user_agent": userAgent,
-			"subscription_bytes": subscriptionBytes.Load(),
+			"subscription_bytes":         subscriptionBytes.Load(),
+			"udp_rcvbuf_requested_bytes": udpReceiveSize,
+			"udp_rcvbuf_effective_bytes": bind.receiveBuffer.Load(),
+			"udp_datagrams":              bind.datagrams.Load(),
+			"udp_read_bytes":             bind.received.Load(),
+			"udp_read_errors":            bind.readErrors.Load(),
 		}
 		for _, line := range strings.Split(status, "\n") {
 			key, value, _ := strings.Cut(line, "=")

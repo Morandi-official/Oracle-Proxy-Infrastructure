@@ -184,6 +184,9 @@ function Write-TransferDiagnostic([string]$route, [string]$direction, [int]$curl
         $peerStatus = Get-LocalJson $fixture.status_url
         $diagnostic.rx_bytes = $peerStatus.rx_bytes
         $diagnostic.tx_bytes = $peerStatus.tx_bytes
+        $diagnostic.udp_datagrams = $peerStatus.udp_datagrams
+        $diagnostic.udp_read_bytes = $peerStatus.udp_read_bytes
+        $diagnostic.udp_read_errors = $peerStatus.udp_read_errors
         $diagnostic.upload_requests = $peerStatus.upload_requests
         $diagnostic.upload_declared_bytes = $peerStatus.upload_declared_bytes
         $diagnostic.upload_stream_bytes = $peerStatus.upload_stream_bytes
@@ -359,6 +362,7 @@ try {
     $expectedProfileBytes = (Get-Item -LiteralPath $profileFile).Length
     $expectedProfileDigest = (Get-FileHash -LiteralPath $profileFile).Hash
     $initial = Get-LocalJson $fixture.status_url
+    Write-Output "FLCLASH_STOCK_WINDOWS_FIXTURE_UDP_RCVBUF=requested:$($initial.udp_rcvbuf_requested_bytes);effective:$($initial.udp_rcvbuf_effective_bytes)"
     if ($initial.subscription_hits -ne 0 -or $initial.subscription_bytes -ne 0 -or $initial.last_handshake_time_sec -ne 0 -or
         $initial.download_requests -ne 0 -or $initial.upload_requests -ne 0) {
         throw 'DISPOSABLE_ORIGIN_INITIAL_STATE_UNEXPECTED'

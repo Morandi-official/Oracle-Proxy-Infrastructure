@@ -160,12 +160,14 @@ def supports_netem_seed():
     return "seed SEED" in result.stderr
 
 
-def netem(server, loss, round_number, seeded):
+def netem(server, loss, round_number, seeded, *, rate_mbps=None):
     seeds = {}
     for name, prefix, dev, seed in (("client_egress", [], CLIENT_DEV, NETEM_SEEDS[0]),
                                     ("server_egress", server, SERVER_DEV, NETEM_SEEDS[1])):
         seed = seed + round_number if seeded else None
         options = ["seed", str(seed)] if seed is not None else []
+        if rate_mbps is not None:
+            options += ["rate", f"{rate_mbps}mbit"]
         fixture.run(*prefix, "tc", "qdisc", "replace", "dev", dev, "root", "handle", "1:", "netem",
                     "limit", "20000", "delay", f"{DELAY_MS}ms", "loss", f"{loss}%", *options)
         if seed is not None:

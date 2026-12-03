@@ -4,6 +4,7 @@ on:
     paths:
       - '.github/workflows/flclash-high-latency-lab.yml'
       - 'ops/flclash-diagnosis/ci_high_latency.py'
+      - 'ops/flclash-diagnosis/ci_sustained_bandwidth.py'
       - 'ops/flclash-diagnosis/ci_mtu.py'
       - 'ops/flclash-diagnosis/flclash-0896-headless-listeners.patch'
   push:
@@ -11,6 +12,7 @@ on:
     paths:
       - '.github/workflows/flclash-high-latency-lab.yml'
       - 'ops/flclash-diagnosis/ci_high_latency.py'
+      - 'ops/flclash-diagnosis/ci_sustained_bandwidth.py'
       - 'ops/flclash-diagnosis/ci_mtu.py'
       - 'ops/flclash-diagnosis/flclash-0896-headless-listeners.patch'
   workflow_dispatch:
@@ -21,7 +23,11 @@ permissions:
 jobs:
   ipv4-loss-control:
     runs-on: ubuntu-24.04
-    timeout-minutes: 17
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        probe: [short, sustained]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -56,4 +62,8 @@ jobs:
       - name: Install disposable namespace dependencies
         run: sudo apt-get update && sudo apt-get install -y wireguard-tools ethtool
       - name: Compare WireGuard and Hysteria2 with matched delay and controlled loss
+        if: matrix.probe == 'short'
         run: sudo env ORACLE_FLCLASH_DISPOSABLE_CI=1 unshare -n python3 -B ops/flclash-diagnosis/ci_high_latency.py "$RUNNER_TEMP/flclash-0896-lab"
+      - name: Qualify sustained throughput on the same delayed and lossy link
+        if: matrix.probe == 'sustained'
+        run: sudo env ORACLE_FLCLASH_DISPOSABLE_CI=1 unshare -n python3 -B ops/flclash-diagnosis/ci_sustained_bandwidth.py "$RUNNER_TEMP/flclash-0896-lab"

@@ -2,6 +2,7 @@
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 import ipaddress
 import json
 from pathlib import Path
@@ -70,7 +71,11 @@ def measure(binary, command):
         node, = original['proxies']
         node.update(ip=TEST_IP, server=expected)
         nested = profile_through_relay(original, password, receipt)
-        for index, profiles in enumerate(((original, nested), (nested, original)), 1):
+        large_carrier = deepcopy(nested)
+        # This change is only on the client's private WireGuard layer. It
+        # allows a 1280-byte Hysteria QUIC payload plus its IPv4/UDP headers.
+        large_carrier['proxies'][0]['mtu'] = 1340
+        for index, profiles in enumerate(((nested, large_carrier), (large_carrier, nested)), 1):
             for profile in profiles:
                 before = snapshot(child)
                 with running_core(binary, profile):
@@ -80,7 +85,7 @@ def measure(binary, command):
                 deltas = {key: after[key] - before[key] for key in ('rx', 'tx')}
                 if min(deltas.values()) <= 0:
                     raise RuntimeError('OFFPOOL_PEER_TRANSFER_NOT_OBSERVED')
-                arm = 'nested' if profile is nested else 'wireguard'
+                arm = 'nested_1280' if profile is nested else 'nested_1340'
                 print('OFFPOOL_CLOUVIDER_SAMPLE=' + json.dumps({
                     'round': index, 'arm': arm, 'peer_bytes': deltas, **result,
                 }), flush=True)

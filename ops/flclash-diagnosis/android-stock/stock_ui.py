@@ -21,6 +21,7 @@ PROBE = "org.morandi.flclashlab"
 PROFILE = "FlClashLab.yaml"
 TAG = "FlClashLabProbe"
 LAYOUT_FILE = "/data/local/tmp/flclash-lab-layout.xml"
+UI_MARKERS = ("Disclaimer", "Agree", "Data Collection Notice", "Confirm", "Dashboard", "Profiles", "Add Profile")
 
 
 class LabFailure(RuntimeError):
@@ -31,12 +32,22 @@ def label(node):
     return node.get("text") or node.get("content-desc") or ""
 
 
+def labels(node):
+    return [" ".join(node.get(key, "").split()) for key in ("text", "content-desc")]
+
+
 def find_label(nodes, text):
-    return next((node for node in nodes if label(node) == text), None)
+    return next((node for node in nodes if text in labels(node)), None)
 
 
 def find_tab(nodes, title):
-    return next((node for node in nodes if label(node).startswith(title + "\nTab")), None)
+    return next((node for node in nodes if any(text.startswith(title + " Tab")
+                 or (text == title and node.get("clickable") == "true") for text in labels(node))), None)
+
+
+def find_title(nodes, title):
+    return next((node for node in nodes if any(text == title or text.startswith(title + " ")
+                 for text in labels(node))), None)
 
 
 class Android:
@@ -80,8 +91,11 @@ class Android:
 
     def wait_ui(self, condition, description, seconds=65):
         deadline = time.monotonic() + seconds
+        latest = []
         while time.monotonic() < deadline:
             nodes = self.layout()
+            if nodes:
+                latest = nodes
             result = condition(nodes)
             if result:
                 return result
@@ -89,6 +103,9 @@ class Android:
             if wait and any("isn't responding" in label(node) for node in nodes):
                 self.tap(wait)
             time.sleep(0.5)
+        diagnostic = {"stage": description, "nodes": len(latest),
+                      "markers": [name for name in UI_MARKERS if find_title(latest, name)]}
+        print("STOCK_FLCLASH_UI_TIMEOUT=" + json.dumps(diagnostic), flush=True)
         raise LabFailure(f"Stock FlClash did not show {description}")
 
     def prepare(self, asset):
@@ -97,14 +114,23 @@ class Android:
             raise LabFailure("Installed FlClash is not version 0.8.96")
         self.open(FLCLASH + "/.MainActivity")
 
-        def dismiss_notice(nodes):
-            if find_label(nodes, "Data Collection Notice"):
+        def dismiss_first_launch_dialogs(nodes):
+            if find_title(nodes, "Disclaimer"):
+                agree = find_label(nodes, "Agree")
+                if agree:
+                    self.tap(agree)
+                    print("STOCK_FLCLASH_DISCLAIMER=ACCEPTED", flush=True)
+                return None
+            if find_title(nodes, "Data Collection Notice"):
                 confirm = find_label(nodes, "Confirm")
                 if confirm:
                     self.tap(confirm)
+                    print("STOCK_FLCLASH_DATA_NOTICE=DISMISSED", flush=True)
+                return None
             return find_tab(nodes, "Dashboard")
 
-        self.wait_ui(dismiss_notice, "the Dashboard tab")
+        self.wait_ui(dismiss_first_launch_dialogs, "the first-launch Dashboard tab")
+        print("STOCK_FLCLASH_DASHBOARD=OPEN", flush=True)
         uri = "flclash://install-config?url=" + quote(asset, safe="")
         self.open(FLCLASH + "/.MainActivity", "-a", "android.intent.action.VIEW", "-d", uri)
         confirm = self.wait_ui(
@@ -112,13 +138,14 @@ class Android:
             "the subscription confirmation",
         )
         self.tap(confirm)
+        print("STOCK_FLCLASH_SUBSCRIPTION=CONFIRMED", flush=True)
         self.tap(self.wait_ui(lambda nodes: find_tab(nodes, "Profiles"), "the Profiles tab"))
 
         def profile_card(nodes):
             return next((node for node in nodes if label(node).split("\n", 1)[0] == PROFILE), None)
 
         self.tap(self.wait_ui(profile_card, "the imported lab profile"))
-        self.tap(self.wait_ui(lambda nodes: find_tab(nodes, "Dashboard"), "the Dashboard tab"))
+        self.tap(self.wait_ui(lambda nodes: find_tab(nodes, "Dashboard"), "the Dashboard tab after import"))
 
     def vpn_connected(self):
         dump = self.shell("dumpsys", "connectivity")

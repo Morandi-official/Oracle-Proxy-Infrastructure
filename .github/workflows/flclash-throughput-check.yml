@@ -14,6 +14,10 @@ on:
         type: choice
         options: [giant, clouvider, private-relay, private-offpool, private-direct-hysteria, private-direct-local-origin]
         default: giant
+      allow_quic_gso:
+        description: Use the default UDP segmentation offload behavior in the local-origin client
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -71,6 +75,7 @@ jobs:
           CI_KEY: ${{ secrets.ORACLE_CI_OPS_KEY }}
           KNOWN_HOSTS: ${{ secrets.ORACLE_CI_KNOWN_HOSTS }}
           BENCHMARK_ORIGIN: ${{ inputs.origin }}
+          BENCHMARK_ALLOW_QUIC_GSO: ${{ inputs.allow_quic_gso }}
         run: |
           set -euo pipefail
           sudo apt-get update -qq

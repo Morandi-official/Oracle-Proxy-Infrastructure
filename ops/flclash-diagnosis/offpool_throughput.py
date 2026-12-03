@@ -157,7 +157,7 @@ def local_curl(port, route, path):
 
 
 def core_udp_sockets(binary):
-    children = Path(f'/proc/self/task/{os.getpid()}/children').read_text().split()
+    children = subprocess.check_output(['ps', '--ppid', str(os.getpid()), '-o', 'pid='], text=True, timeout=5).split()
     pids = [pid for pid in children if Path(f'/proc/{pid}/exe').resolve() == Path(binary)]
     if len(pids) != 1:
         raise RuntimeError('OFFPOOL_LOCAL_CORE_IDENTITY_UNVERIFIED')
@@ -221,12 +221,14 @@ def local_observation(child):
     if not select.select([child.stdout], [], [], 15)[0]:
         raise RuntimeError('OFFPOOL_LOCAL_HOST_STATS_TIMED_OUT')
     record = json.loads(child.stdout.readline(2048))
-    if record.get('status') != 'STATS' or record.get('scope') != 'host_aggregate':
+    seconds = record.get('seconds')
+    if (record.get('status') != 'STATS' or record.get('scope') != 'host_aggregate' or
+            type(seconds) not in (int, float) or not 0 <= seconds <= 100):
         raise RuntimeError('OFFPOOL_LOCAL_HOST_STATS_INVALID')
     counters = {section: {key: value for key, value in record[section].items()
                          if re.fullmatch(r'[a-zA-Z_]{1,25}', key) and type(value) is int and 0 <= value < 1 << 63}
                 for section in ('udp', 'nic', 'qdisc')}
-    return {'scope': 'host_aggregate', 'seconds': float(record['seconds']), **counters}
+    return {'scope': 'host_aggregate', 'seconds': seconds, **counters}
 
 
 def measure_local_hysteria(binary, command):
@@ -246,6 +248,10 @@ def measure_local_hysteria(binary, command):
                 not isinstance(token, str) or not re.fullmatch(r'[A-Za-z0-9_-]{43}', token)):
             raise RuntimeError('OFFPOOL_LOCAL_RECEIPT_UNVERIFIED')
         config = hysteria_test_profile(expected, password, receipt['fingerprint'])
+        allow_gso = os.environ.get('BENCHMARK_ALLOW_QUIC_GSO') == 'true'
+        if allow_gso:
+            config.pop('experimental')
+        print('OFFPOOL_LOCAL_ORIGIN_CONFIG=' + json.dumps({'allow_client_gso': allow_gso}), flush=True)
         header = f'X-FlClash-Probe: {token}\n'.encode('ascii')
         payload = hashlib.shake_256(token.encode('ascii')).digest(LOCAL_BYTES)
         digest = hashlib.sha256(payload).digest()
@@ -254,10 +260,14 @@ def measure_local_hysteria(binary, command):
             (directory / 'payload').write_bytes(payload)
             with running_core(binary, config):
                 verify_local_sessions(binary, port, header)
+                complete = True
                 for direction in ('download', 'upload'):
                     sample = local_wave(port, header, directory, digest, upload=direction == 'upload')
+                    complete = complete and sample['completed']
                     print('OFFPOOL_LOCAL_ORIGIN_WAVE=' + json.dumps({'direction': direction, **sample}), flush=True)
                 print('OFFPOOL_LOCAL_ORIGIN_HOST=' + json.dumps(local_observation(child)), flush=True)
+                if not complete:
+                    raise RuntimeError('OFFPOOL_LOCAL_ORIGIN_TRANSFER_INCOMPLETE')
 
 
 if __name__ == '__main__':

@@ -47,7 +47,8 @@ class LocalReceiver(http.server.BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def authenticated(self):
-        if hmac.compare_digest(self.headers.get('X-FlClash-Probe', ''), self.server.token):
+        header = self.headers.get('X-FlClash-Probe', '')
+        if header.isascii() and hmac.compare_digest(header, self.server.token):
             return True
         self.reply(403)
         return False

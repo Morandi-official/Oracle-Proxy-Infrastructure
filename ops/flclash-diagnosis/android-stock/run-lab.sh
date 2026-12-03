@@ -120,7 +120,9 @@ if [[ $booted != true ]]; then
     exit 1
 fi
 
-"$adb" -s "$serial" shell input keyevent 82
+"$adb" -s "$serial" shell input keyevent KEYCODE_WAKEUP
+"$adb" -s "$serial" shell wm dismiss-keyguard
+"$adb" -s "$serial" shell settings put system screen_off_timeout 2147483647
 "$adb" -s "$serial" shell wm size 720x1280
 "$adb" -s "$serial" shell wm density 320
 "$adb" -s "$serial" shell settings put global window_animation_scale 0

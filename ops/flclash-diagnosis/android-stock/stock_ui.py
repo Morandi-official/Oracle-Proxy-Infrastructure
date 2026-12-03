@@ -17,13 +17,20 @@ from xml.etree import ElementTree
 
 
 FLCLASH = "com.follow.clash"
+MAIN_ACTIVITY = FLCLASH + "/.MainActivity"
 PROBE = "org.morandi.flclashlab"
 PROFILE = "FlClashLab.yaml"
 TAG = "FlClashLabProbe"
 LAYOUT_FILE = "/data/local/tmp/flclash-lab-layout.xml"
 NO_PROFILE = "No profile, Please add a profile"
 UI_MARKERS = ("Disclaimer", "Agree", "Data Collection Notice", "Confirm", "Dashboard", "Profiles", "Add Profile",
-              NO_PROFILE, PROFILE)
+              "Crash detected", NO_PROFILE, PROFILE)
+SYSTEM_PACKAGES = {"android", "com.android.systemui", "com.android.launcher3", "com.google.android.apps.nexuslauncher",
+                   "com.android.vpndialogs", "com.android.permissioncontroller", "com.google.android.permissioncontroller"}
+SYSTEM_IDS = {"aerr_wait", "aerr_close", "alertTitle", "message", "button1", "button2", "notification_panel",
+              "lockscreen_clock_view", "keyguard_status_view", "workspace"}
+SYSTEM_LABELS = ("Wait", "Close app", "OK", "Cancel", "Connection request", "App info")
+COMPONENT = re.compile(r"\b([A-Za-z0-9_.]+)/(\.?[A-Za-z0-9_.$]+)")
 
 
 class LabFailure(RuntimeError):
@@ -52,6 +59,19 @@ def find_title(nodes, title):
                  for text in labels(node))), None)
 
 
+def activity(line):
+    match = COMPONENT.search(line)
+    if match:
+        package, name = match.groups()
+        if package in SYSTEM_PACKAGES | {FLCLASH, PROBE}:
+            return package, package == FLCLASH and name in {".MainActivity", FLCLASH + ".MainActivity"}
+        return "other", False
+    for package in sorted(SYSTEM_PACKAGES - {"android"}):
+        if re.search(r"(?<![\w.])" + re.escape(package) + r"(?![\w.])", line):
+            return package, False
+    return "unavailable", False
+
+
 class Android:
     def __init__(self, adb, serial):
         self.adb = [adb, "-s", serial]
@@ -74,7 +94,7 @@ class Android:
             raise LabFailure("Android could not launch the requested activity")
 
     def layout(self):
-        command = f"uiautomator dump {LAYOUT_FILE} >/dev/null && cat {LAYOUT_FILE}"
+        command = f"rm -f {LAYOUT_FILE} && uiautomator dump {LAYOUT_FILE} >/dev/null && cat {LAYOUT_FILE}"
         try:
             output = self.shell("sh", "-c", command, timeout=15)
             return [node.attrib for node in ElementTree.fromstring(output).iter("node")]
@@ -91,9 +111,39 @@ class Android:
     def tap_at(self, x, y):
         self.shell("input", "tap", str(x), str(y))
 
+    def foreground(self):
+        window = self.shell("dumpsys", "window", timeout=6)
+        activities = self.shell("dumpsys", "activity", "activities", timeout=6)
+        focus = re.search(r"(?m)^\s*mCurrentFocus\s*[:=](.*)$", window)
+        resumed = re.search(r"(?m)^\s*(?:mResumedActivity|topResumedActivity|mTopResumedActivity)\s*[:=](.*)$", activities)
+        focused_package, focused_main = activity(focus[1] if focus else "")
+        resumed_package, resumed_main = activity(resumed[1] if resumed else "")
+        locked = bool(re.search(r"\b(?:mShowingLockscreen|mKeyguardShowing|isStatusBarKeyguard)=true\b", window))
+        return {"focused_package": focused_package, "resumed_package": resumed_package, "focused_stock_main": focused_main,
+                "resumed_stock_main": resumed_main, "keyguard": locked}
+
+    def wake(self):
+        self.shell("input", "keyevent", "KEYCODE_WAKEUP")
+        self.shell("wm", "dismiss-keyguard")
+
+    def report_ui(self, stage, nodes):
+        diagnostic = {"stage": stage, "nodes": len(nodes),
+                      "markers": [name for name in UI_MARKERS if find_title(nodes, name)]}
+        try:
+            diagnostic.update(self.foreground())
+        except LabFailure:
+            diagnostic["foreground"] = "unavailable"
+        system = [node for node in nodes if node.get("package") in SYSTEM_PACKAGES]
+        diagnostic["system_packages"] = sorted({node["package"] for node in system})
+        diagnostic["system_labels"] = [name for name in SYSTEM_LABELS if find_label(system, name)]
+        diagnostic["system_ids"] = sorted({node.get("resource-id", "").split("/")[-1] for node in system} & SYSTEM_IDS)
+        diagnostic["anr"] = any(re.search(r"isn't responding|is not responding", label(node), re.IGNORECASE) for node in system)
+        print("STOCK_FLCLASH_UI_TIMEOUT=" + json.dumps(diagnostic), flush=True)
+
     def wait_ui(self, condition, description, seconds=65):
         deadline = time.monotonic() + seconds
         latest = []
+        waited = False
         while time.monotonic() < deadline:
             nodes = self.layout()
             if nodes:
@@ -101,40 +151,64 @@ class Android:
             result = condition(nodes)
             if result:
                 return result
-            wait = find_label(nodes, "Wait")
-            if wait and any("isn't responding" in label(node) for node in nodes):
+            system = [node for node in nodes if node.get("package") in {"android", "com.android.systemui"}]
+            wait = find_label(system, "Wait")
+            if wait and not waited and any(re.search(r"isn't responding|is not responding", label(node), re.IGNORECASE)
+                                          for node in system):
                 self.tap(wait)
+                waited = True
+                print("STOCK_FLCLASH_ANDROID_ANR=WAIT", flush=True)
             time.sleep(0.5)
-        diagnostic = {"stage": description, "nodes": len(latest),
-                      "markers": [name for name in UI_MARKERS if find_title(latest, name)]}
-        print("STOCK_FLCLASH_UI_TIMEOUT=" + json.dumps(diagnostic), flush=True)
+        self.report_ui(description, latest)
         raise LabFailure(f"Stock FlClash did not show {description}")
 
-    def confirm_subscription(self, asset):
+    def start_dashboard(self):
         version = self.shell("dumpsys", "package", FLCLASH)
         if not re.search(r"(?m)^\s*versionName=0\.8\.96\s*$", version):
             raise LabFailure("Installed FlClash is not version 0.8.96")
-        self.open(FLCLASH + "/.MainActivity")
 
         def dismiss_first_launch_dialogs(nodes):
+            stale_consent = find_label([node for node in nodes if node.get("package") == "com.android.vpndialogs"], "Cancel")
+            if stale_consent:
+                self.tap(stale_consent)
+                return None
             if find_title(nodes, "Disclaimer"):
                 agree = find_label(nodes, "Agree")
                 if agree:
                     self.tap(agree)
                     print("STOCK_FLCLASH_DISCLAIMER=ACCEPTED", flush=True)
                 return None
-            if find_title(nodes, "Data Collection Notice"):
+            if find_title(nodes, "Crash detected") or find_title(nodes, "Data Collection Notice"):
                 confirm = find_label(nodes, "Confirm")
                 if confirm:
                     self.tap(confirm)
-                    print("STOCK_FLCLASH_DATA_NOTICE=DISMISSED", flush=True)
+                    notice = "CRASH_NOTICE" if find_title(nodes, "Crash detected") else "DATA_NOTICE"
+                    print(f"STOCK_FLCLASH_{notice}=DISMISSED", flush=True)
                 return None
             return find_tab(nodes, "Dashboard")
 
-        self.wait_ui(dismiss_first_launch_dialogs, "the first-launch Dashboard tab")
-        print("STOCK_FLCLASH_DASHBOARD=OPEN", flush=True)
+        for attempt in (1, 2):
+            self.wake()
+            if attempt == 2:
+                self.shell("am", "force-stop", FLCLASH)
+                print("STOCK_FLCLASH_STARTUP=RELAUNCH", flush=True)
+            try:
+                self.open(MAIN_ACTIVITY, "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER")
+                self.wait_ui(dismiss_first_launch_dialogs, "the first-launch Dashboard tab", seconds=35)
+                foreground = self.foreground()
+                if not foreground["resumed_stock_main"] or foreground["keyguard"]:
+                    self.report_ui("the resumed stock MainActivity", self.layout())
+                    raise LabFailure("Android did not resume the stock FlClash MainActivity")
+                print("STOCK_FLCLASH_DASHBOARD=OPEN", flush=True)
+                return
+            except LabFailure:
+                if attempt == 2:
+                    raise
+
+    def confirm_subscription(self, asset):
+        self.start_dashboard()
         uri = "flclash://install-config?url=" + quote(asset, safe="")
-        self.open(FLCLASH + "/.MainActivity", "-a", "android.intent.action.VIEW", "-d", uri)
+        self.open(MAIN_ACTIVITY, "-a", "android.intent.action.VIEW", "-d", uri)
         confirm = self.wait_ui(
             lambda nodes: find_label(nodes, "Confirm") if any(PROFILE in label(node) for node in nodes) else None,
             "the subscription confirmation",
@@ -182,7 +256,7 @@ class Android:
     def set_vpn(self, enabled):
         if self.vpn_connected() == enabled:
             return
-        self.open(FLCLASH + "/.MainActivity")
+        self.open(MAIN_ACTIVITY)
         self.tap(self.wait_ui(lambda nodes: find_tab(nodes, "Dashboard"), "the Dashboard tab"))
         # The stock play icon has no text or accessible name. The runner fixes
         # display size and DPI so this point falls inside the Dashboard button.
@@ -193,11 +267,11 @@ class Android:
             if self.vpn_connected() == enabled:
                 return
             if enabled:
-                consent = next((node for node in self.layout()
-                                if node.get("package") == "com.android.vpndialogs" and label(node) == "OK"), None)
+                consent = find_label([node for node in self.layout() if node.get("package") == "com.android.vpndialogs"], "OK")
                 if consent:
                     self.tap(consent)
             time.sleep(0.5)
+        self.report_ui("the requested Android VPN state", self.layout())
         raise LabFailure("Stock FlClash did not change the Android VPN state")
 
     def transfer(self, target, run, enabled, streams, length):

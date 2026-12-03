@@ -827,6 +827,9 @@ def main(arguments):
                 return
     if operation == 'preflight':
         request=json.loads(Path(__file__).with_name('request.json').read_text())
+        if request == {'operation': 'preflight', 'request_id': 'flclash-offpool-speed-acceptance'}:
+            run([sys.executable, '-I', str(Path(__file__).with_name('flclash_offpool_lab.py'))])
+            return
         if request.get('request_id') == 'flclash-private-relay-lab' and request.get('operation') == 'preflight':
             run([sys.executable, '-I', str(Path(__file__).with_name('flclash_private_relay_lab.py'))])
             return

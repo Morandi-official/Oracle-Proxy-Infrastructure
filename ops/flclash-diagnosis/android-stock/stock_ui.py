@@ -59,6 +59,24 @@ def find_title(nodes, title):
                  for text in labels(node))), None)
 
 
+def dashboard_vpn_button(nodes):
+    # Stock v0.8.96 uses an unlabeled floating play button at the bottom right.
+    # The runner fixes the screen to 720x1280 at 320 DPI. The running button
+    # expands left and shows the elapsed time in the same spot.
+    for node in nodes:
+        if node.get("package") != FLCLASH or node.get("clickable") != "true":
+            continue
+        name = label(node).strip()
+        if name and not re.fullmatch(r"(?:\d+:)?\d{1,2}:\d{2}", name):
+            continue
+        bounds = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds", ""))
+        if bounds:
+            left, top, right, bottom = map(int, bounds.groups())
+            if left <= 628 < right and top <= 1030 < bottom and 80 <= bottom - top <= 128:
+                return node
+    return None
+
+
 def activity(line):
     match = COMPONENT.search(line)
     if match:
@@ -216,17 +234,16 @@ class Android:
         self.tap(confirm)
         print("STOCK_FLCLASH_SUBSCRIPTION=CONFIRMED", flush=True)
 
-    def select_profile(self):
-        def profile_card(nodes):
-            return find_title(nodes, PROFILE)
-
-        # The stock link handler navigates to Profiles before downloading and validating the file.
+    def wait_for_import(self):
+        # The fresh guest has one import. Stock putProfile selects the first
+        # profile after validation, and Dashboard only renders this button
+        # when the profile list is non-empty.
+        self.tap(self.wait_ui(lambda nodes: find_tab(nodes, "Dashboard"), "the Dashboard tab after import"))
         try:
-            self.tap(self.wait_ui(profile_card, "the imported lab profile"))
+            self.wait_ui(dashboard_vpn_button, "the Dashboard VPN button after profile validation")
         except LabFailure:
             self.report_import_errors()
             raise
-        self.tap(self.wait_ui(lambda nodes: find_tab(nodes, "Dashboard"), "the Dashboard tab after import"))
 
     def report_import_errors(self):
         try:
@@ -258,9 +275,7 @@ class Android:
             return
         self.open(MAIN_ACTIVITY)
         self.tap(self.wait_ui(lambda nodes: find_tab(nodes, "Dashboard"), "the Dashboard tab"))
-        # The stock play icon has no text or accessible name. The runner fixes
-        # display size and DPI so this point falls inside the Dashboard button.
-        self.tap_at(628, 1030)
+        self.tap(self.wait_ui(dashboard_vpn_button, "the Dashboard VPN button"))
 
         deadline = time.monotonic() + 45
         while time.monotonic() < deadline:
@@ -371,7 +386,7 @@ def main():
     if not (receipt["profile_served"] and receipt["profile_official_ua"]):
         android.report_import_errors()
         raise LabFailure("The fixture did not serve the subscription to the official FlClash user agent")
-    android.select_profile()
+    android.wait_for_import()
     print("STOCK_FLCLASH_PROFILE_IMPORT=PASS", flush=True)
     rows = []
     try:

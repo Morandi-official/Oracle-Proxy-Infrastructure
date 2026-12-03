@@ -12,6 +12,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "distribution"))
@@ -114,12 +115,22 @@ def verify_download_variants(url, profile_id, standard):
     return alternate if len(standard["proxies"]) == 1 else None
 
 
-def probe_account(admin, account_id, expected_exit, listen_port):
+@contextmanager
+def issued_profile(admin, account_id):
     created = admin.api("/api/flclash/create", {"user_id": account_id}, expected=201)["profile"]
     profile_id = str(uuid.UUID(created["id"]))
     path = "/api/flclash/" + profile_id
     try:
         url = admin.api(path, {"action": "link"})["url"]
+        yield url, profile_id
+    finally:
+        if admin.api(path, {"action": "revoke"}).get("deleted") is not True:
+            raise RuntimeError("CI_FLCLASH_PROFILE_RETIREMENT_UNCONFIRMED")
+        print("CI_FLCLASH_PROFILE_RETIRED=PASS", flush=True)
+
+
+def probe_account(admin, account_id, expected_exit, listen_port):
+    with issued_profile(admin, account_id) as (url, profile_id):
         profile = download_profile(url, profile_id)
         nodes = profile["proxies"]
         if not nodes or any(node["type"] != "wireguard" or node["port"] != listen_port for node in nodes):
@@ -166,13 +177,9 @@ def probe_account(admin, account_id, expected_exit, listen_port):
         if not probe(binary, backup, *probe_args, scenario="DOH_SECONDARY"):
             raise RuntimeError("ISSUED_PROFILE_SECONDARY_DOH_FAILED")
         print("PRODUCTION_FLCLASH_SECONDARY_DOH=PASS", flush=True)
-    finally:
-        if admin.api(path, {"action": "revoke"}).get("deleted") is not True:
-            raise RuntimeError("CI_FLCLASH_PROFILE_RETIREMENT_UNCONFIRMED")
-        print("CI_FLCLASH_PROFILE_RETIRED=PASS", flush=True)
 
 
-def main():
+def main(run_probe=probe_account, *, quota_bytes=10 * 1024 * 1024):
     if (os.environ.get("GITHUB_ACTIONS"), os.environ.get("RUNNER_ENVIRONMENT"),
         os.environ.get("GITHUB_REF")) != ("true", "github-hosted", "refs/heads/main"):
         raise RuntimeError("MAIN_DISPOSABLE_CLOUD_REQUIRED")
@@ -196,21 +203,23 @@ def main():
             "username": username,
             "password": secrets.token_urlsafe(32),
             "device_limit": 1,
-            "quota_bytes": 10485760,
+            "quota_bytes": quota_bytes,
             "expires_at": int(time.time()) + 3600,
             "enabled": True,
             "ingress_access": role,
             "ingress_preferred": role,
         }})
         account_id = str(uuid.UUID(saved["saved_user_id"]))
-        if not any(user["id"] == account_id and user.get("username") == username and
-                   user.get("is_admin_account") is False and user["status"] == "active"
-                   for user in saved["users"]):
+        owned_user = next((user for user in saved["users"] if user["id"] == account_id), None)
+        if (not owned_user or owned_user.get("username") != username
+            or owned_user.get("is_admin_account") is not False or owned_user["status"] != "active"):
             raise RuntimeError("TEMPORARY_ACCOUNT_NOT_VERIFIED")
+        if any((owned_user.get("rate") or {}).get(key) for key in ("download_bps", "upload_bps")):
+            raise RuntimeError("TEMPORARY_ACCOUNT_HAS_A_RATE_CAP")
         print("TEMPORARY_ACCOUNT_CREATED=PASS", flush=True)
         if saved["ingress_endpoints"].get(role) != expected_exit:
             raise RuntimeError("PRODUCTION_INGRESS_CHANGED")
-        probe_account(admin, account_id, expected_exit, listen_port)
+        run_probe(admin, account_id, expected_exit, listen_port)
     finally:
         state = admin.api("/api/control")
         owned = [user for user in state["users"] if user.get("name") == username]

@@ -1,0 +1,32 @@
+name: Measure FlClash bulk throughput on one fixed origin
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/flclash-throughput-check.yml, ops/flclash-diagnosis/throughput.py]
+permissions:
+  contents: read
+concurrency:
+  group: flclash-issued-profile-check
+  cancel-in-progress: false
+jobs:
+  baseline:
+    runs-on: ubuntu-24.04
+    environment: oracle-ops
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install the pinned Mihomo core
+        run: |
+          set -euo pipefail
+          candidate="$RUNNER_TEMP/mihomo-1.19.33.gz"
+          curl --fail --location --retry 2 --max-time 90 -o "$candidate" https://github.com/MetaCubeX/mihomo/releases/download/v1.19.33/mihomo-linux-amd64-v1-v1.19.33.gz
+          echo "8ec92e7b2fdc6b853ba00156bab7e4e965c8b0d843b8c4ac8ab98795f02ad524  $candidate" | sha256sum --check --status
+          gzip -dc "$candidate" > "$RUNNER_TEMP/mihomo-1.19.33"
+          chmod 700 "$RUNNER_TEMP/mihomo-1.19.33"
+      - name: Compare direct service and serial issued profile variants
+        env:
+          ADMIN_LOCAL_ACCEPTANCE_USERNAME: ${{ secrets.ORACLE_ADMIN_LOCAL_USERNAME }}
+          ADMIN_LOCAL_ACCEPTANCE_PASSWORD: ${{ secrets.ORACLE_ADMIN_LOCAL_PASSWORD }}
+        run: python3 ops/flclash-diagnosis/throughput.py "$RUNNER_TEMP/mihomo-1.19.33"

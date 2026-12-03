@@ -1,0 +1,179 @@
+"""Interleave production FlClash throughput controls on a disposable runner."""
+from contextlib import contextmanager
+from copy import deepcopy
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+from issued_profile import download_profile, issued_profile, main
+
+HOST = "lon.speedtest.clouvider.net"
+ORIGIN = "https://" + HOST + "/backend/"
+DOWNLOAD = 4 * 1024 * 1024
+UPLOAD = 2 * 1024 * 1024
+PROXY = ["--socks5", "127.0.0.1:7890", "--noproxy", ""]
+DIRECT = ["--noproxy", "*"]
+
+
+def curl_args(address, route):
+    return [
+        "curl", "-q", "--proto", "=https", "--http1.1",
+        "--silent", "--show-error", "--fail", "--connect-timeout", "6",
+        "--resolve", f"{HOST}:443:{address}", "-H", "Accept-Encoding: identity", *route,
+    ]
+
+
+def verify_exit(address, route, expected=None):
+    response = subprocess.run(
+        [*curl_args(address, route), "--max-time", "10", "--max-filesize", "1024", ORIGIN + "getIP.php"],
+        capture_output=True, timeout=12,
+    )
+    if response.returncode or len(response.stdout) > 1024:
+        raise RuntimeError("FIXED_ORIGIN_EXIT_PROOF_FAILED")
+    observed = ipaddress.IPv4Address(json.loads(response.stdout)["processedString"].strip())
+    if not observed.is_global or (expected is not None and str(observed) != expected):
+        raise RuntimeError("FIXED_ORIGIN_WRONG_EGRESS")
+    return observed
+
+
+def transfer(address, route, *, upload):
+    expected = UPLOAD if upload else DOWNLOAD
+    tail = [
+        "--limit-rate", "8M", "--max-time", "20", "--write-out", "%{json}", "--output", os.devnull,
+    ]
+    if upload:
+        tail += [
+            "--max-filesize", "8192", "-H", "Expect:", "-H", "Content-Type: application/octet-stream",
+            "--data-binary", "@-", ORIGIN + "empty.php",
+        ]
+    else:
+        tail += ["--max-filesize", str(DOWNLOAD), ORIGIN + "garbage.php?ckSize=4"]
+    result = subprocess.run(
+        [*curl_args(address, route), *tail], input=bytes(expected) if upload else None,
+        capture_output=True, timeout=23,
+    )
+    report = json.loads(result.stdout) if result.stdout else {}
+    actual = report.get("size_upload" if upload else "size_download", 0)
+    elapsed = report.get("time_total", 0)
+    first_byte = report.get("time_starttransfer", 0)
+    data_window = elapsed - report.get("time_pretransfer", 0) if upload else elapsed - first_byte
+    complete = result.returncode == 0 and report.get("http_code") == 200 and actual == expected and data_window > 0
+    return {
+        "status": "complete" if complete else "incomplete",
+        "curl_exit": result.returncode, "http": report.get("http_code"), "bytes": actual,
+        "ttfb_ms": round(first_byte * 1000, 1), "total_ms": round(elapsed * 1000, 1),
+        "data_mbps": round(expected * 8 / data_window / 1e6, 2) if complete else None,
+        "end_to_end_mbps": round(expected * 8 / elapsed / 1e6, 2) if complete else None,
+    }
+
+
+@contextmanager
+def running_core(binary, profile):
+    with tempfile.TemporaryDirectory(prefix="flclash-throughput-") as folder:
+        path = Path(folder) / "profile.yaml"
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w") as config:
+            json.dump(profile, config)
+        process = subprocess.Popen(
+            [binary, "-d", folder, "-f", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                if process.poll() is not None:
+                    raise RuntimeError("BENCHMARK_CORE_EXITED")
+                try:
+                    with socket.create_connection(("127.0.0.1", 7890), timeout=.2):
+                        break
+                except OSError:
+                    time.sleep(.1)
+            else:
+                raise RuntimeError("BENCHMARK_PROXY_UNAVAILABLE")
+            yield
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+
+
+def sample(address, route):
+    return {direction: transfer(address, route, upload=direction == "up") for direction in ("down", "up")}
+
+
+def measure(admin, account_id, expected_exit, listen_port):
+    binary = str(Path(sys.argv[1]).resolve())
+    addresses = socket.getaddrinfo(HOST, 443, family=socket.AF_INET, type=socket.SOCK_STREAM)
+    address = next(ipaddress.IPv4Address(row[4][0]) for row in addresses if ipaddress.IPv4Address(row[4][0]).is_global)
+    if str(verify_exit(address, DIRECT)) == expected_exit:
+        raise RuntimeError("BENCHMARK_DIRECT_EXIT_EQUALS_ORACLE")
+    print(f"FLCLASH_FIXED_ORIGIN={HOST};ADDRESS={address};RATE_CEILING_MBPS=67.1", flush=True)
+    rows = {}
+    with issued_profile(admin, account_id) as (url, profile_id):
+        baseline = download_profile(url, profile_id)
+        alternate = download_profile(url, profile_id, options={"udp": "8443"})
+        for profile in (baseline, alternate):
+            if len(profile["proxies"]) != 1 or profile["rules"] != ["MATCH,Proxy UDP"]:
+                raise RuntimeError("BENCHMARK_SINGLE_FULL_TUNNEL_REQUIRED")
+            if profile["proxies"][0]["server"] != expected_exit:
+                raise RuntimeError("BENCHMARK_ENDPOINT_CHANGED")
+            profile["tun"]["enable"] = False
+        if baseline["proxies"][0]["port"] != listen_port or alternate["proxies"][0]["port"] != 8443:
+            raise RuntimeError("BENCHMARK_PORT_MISMATCH")
+        expected_alternate = deepcopy(baseline)
+        expected_alternate["proxies"][0]["port"] = 8443
+        if alternate != expected_alternate:
+            raise RuntimeError("BENCHMARK_ALTERNATE_PROFILE_CHANGED_UNRELATED_SETTINGS")
+        small = deepcopy(baseline)
+        small["proxies"][0]["mtu"] = 1200
+        large = deepcopy(baseline)
+        large["proxies"][0]["mtu"] = 1380
+        trials = [
+            ("direct", None), ("51820_current", baseline), ("8443_current", alternate),
+            ("51820_trial_1200", small), ("51820_trial_1380", large),
+        ]
+        for round_index in range(3):
+            for label, profile in trials[round_index:] + trials[:round_index]:
+                try:
+                    if profile is None:
+                        results = sample(address, DIRECT)
+                    else:
+                        with running_core(binary, profile):
+                            verify_exit(address, PROXY, expected_exit)
+                            results = sample(address, PROXY)
+                except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+                    category = str(error) if isinstance(error, RuntimeError) else type(error).__name__
+                    results = {direction: {"data_mbps": None, "status": category} for direction in ("down", "up")}
+                rows.setdefault(label, []).append(results)
+                print("FLCLASH_THROUGHPUT_SAMPLE=" + json.dumps(
+                    {"round": round_index + 1, "arm": label, **results}, sort_keys=True
+                ), flush=True)
+    for label, samples in rows.items():
+        summary = {}
+        for direction in ("down", "up"):
+            values = [row[direction]["data_mbps"] for row in samples if row[direction]["data_mbps"] is not None]
+            summary[direction] = {"valid": len(values), "median": statistics.median(values) if values else None}
+        print("FLCLASH_THROUGHPUT_SUMMARY=" + json.dumps({"arm": label, **summary}, sort_keys=True), flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        # Twelve serial tunneled transfers per direction, 72 MiB of payload.
+        main(measure, quota_bytes=96 * 1024 * 1024)
+    except Exception as error:
+        code = str(error)
+        if not isinstance(error, RuntimeError) or not re.fullmatch(r"[A-Z0-9_]{1,80}", code):
+            code = type(error).__name__
+        print("FLCLASH_THROUGHPUT_ERROR=" + code, flush=True)
+        sys.exit(1)

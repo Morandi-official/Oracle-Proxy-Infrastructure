@@ -23,8 +23,8 @@ internal sealed partial class VpnRuntime : IDisposable
     private void ClearRecentAccount(){_secret.RecentAccountState=null;_secret.RecentAccountScope="";}
     private void ForgetLogin(){ClearRecentAccount();if(!Diagnosing){_udpDiagnostics?.Dispose();_udpDiagnostics=null;}LoginPolicy.Forget(_secret);_secret.GuiAuthenticated=false;_interactiveAuthenticated=false;_state=null;_secret.Save();}
     private void RememberVerifiedPort(){
-        string network=CarrierMemory.NetworkHash(_state);
-        int port=_core.NativePort??0;
+        if(_core.NativePort is not int port || _secret.NativeUdpPortPreference!=0)return;
+        string network=CarrierMemory.NetworkHash(EffectiveState());
         if(_secret.NativeUdpPortHint!=port || _secret.CarrierNetworkHash!=network || _secret.CarrierHintUntil<DateTimeOffset.UtcNow.ToUnixTimeSeconds()+60){
             _secret.NativeUdpPortHint=port;_secret.CarrierNetworkHash=network;_secret.CarrierHintUntil=DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeSeconds();_secret.Save();
         }
@@ -71,6 +71,7 @@ internal sealed partial class VpnRuntime : IDisposable
     private string _runningProfile="";
     private string _runningAddress="";
     private long _coreStartedAt;
+    private int _configuredNativePortCount;
     private bool _usingBackup;
     private JsonObject EffectiveState()=>EndpointCatalog.ForIngress(_state!,_usingBackup);
     private string Profile()=>Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(EffectiveState()["tunnel"]!.ToJsonString())));
@@ -183,7 +184,7 @@ internal sealed partial class VpnRuntime : IDisposable
                         }else{
                             if(_probeFailures>=2 && UdpRetryPolicy.ShouldRetry(_verifiedGeneration==_generation,
                                 _core.HandshakeReplyReceived,_core.NativeEvidence,
-                                _probeFailures,(long)System.Diagnostics.Stopwatch.GetElapsedTime(_carrierStarted).TotalMilliseconds,_probePending is not null)
+                                _probeFailures,(long)System.Diagnostics.Stopwatch.GetElapsedTime(_carrierStarted).TotalMilliseconds,_probePending is not null,_configuredNativePortCount)
                                 ){
                                 if(!_usingBackup && _state?["tunnel"]?["backup_address"] is JsonValue backup && EndpointCatalog.Public(backup.GetValue<string>())!=TransportPolicy.IngressAddress(_state)){
                                     _usingBackup=true;_probeFailures=0;_stage="BACKUP_INGRESS";await StopCore();continue;
@@ -299,13 +300,13 @@ internal sealed partial class VpnRuntime : IDisposable
                 ["transport_address"]=_runningAddress,
                 ["endpoint_port"]=int.Parse(_state!["tunnel"]!["endpoint"]!.GetValue<string>().Split(':')[1]),
                 ["started_at"]=DateTimeOffset.UtcNow.ToUnixTimeSeconds(),["started_without_tun"]=standby,
-                ["inner_mtu"]=_state!["tunnel"]?["ipv6_policy"]?.GetValue<string>()=="tunnel"?1280:1200,["preferred_port"]=_secret.NativeUdpPortPreference,["socket_binding"]=_secret.NativeUdpPortPreference==8443?"native_udp_fixed_8443":_secret.NativeUdpAdaptive?"native_udp_adaptive_pair":"native_udp_dual_port",["probe_result"]="pending",["probe_failures"]=0,["core_age_ms"]=0};
+                ["inner_mtu"]=_state!["tunnel"]?["ipv6_policy"]?.GetValue<string>()=="tunnel"?1280:1200,["preferred_port"]=_secret.NativeUdpPortPreference,["socket_binding"]=_secret.NativeUdpPortPreference==8443?"native_udp_fixed_8443":_secret.NativeUdpAdaptive?"native_udp_adaptive":"native_udp_dual_port",["probe_result"]="pending",["probe_failures"]=0,["core_age_ms"]=0};
             var coreTimer=System.Diagnostics.Stopwatch.StartNew();
             // Only private, unconfigured preparation may overlap WFP work.
             // Both tasks must finish successfully before ACTIVATE is sent.
             Task protection=overlapProtection?Task.Run(()=>NativeGuard.Apply(_secret.UuPaths)):Task.CompletedTask;
             await Task.WhenAll(protection,_core.Start(EffectiveState(),_secret,standby:true,probeReady:standby?null:BeginEgressProbe,
-                configuredPorts:ports=>attempt["port_order"]=string.Join(",",ports)));
+                configuredPorts:ports=>{_configuredNativePortCount=ports.Length;attempt["port_order"]=string.Join(",",ports);}));
             if(overlapProtection){_mode="protected";if(_switchTimings is not null)_switchTimings["protection_joined_ms"]=coreTimer.ElapsedMilliseconds;}
             if(_switchTimings is not null)_switchTimings["core_process_ms"]=coreTimer.ElapsedMilliseconds;
             if(!standby && _windowControlled && !HasHolderOwner)throw new IOException("CLIENT_WINDOW_CLOSED");

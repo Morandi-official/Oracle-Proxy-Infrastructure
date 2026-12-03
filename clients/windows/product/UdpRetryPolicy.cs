@@ -8,10 +8,12 @@ namespace OracleProxy.Product;
 internal static class UdpRetryPolicy
 {
     internal static bool ShouldRetry(bool generationVerified,bool replyReceived,
-        JsonObject? evidence,int probeFailures,long elapsedMs,bool probePending)
+        JsonObject? evidence,int probeFailures,long elapsedMs,bool probePending,int portCount=0)
     {
         if(probeFailures<2 || elapsedMs<0)return false;
-        bool cold=SilentColdRetry(generationVerified,replyReceived,evidence);
+        // A three-port plan needs two fresh initiations after the first. A
+        // socket error on one port must not trigger replacement before the third.
+        bool cold=(!generationVerified && !replyReceived && portCount==3) || SilentColdRetry(generationVerified,replyReceived,evidence);
         long budget=cold?12000:8000;
         // Only the silent cold retry has a hard deadline across a pending HTTP
         // request. A genuine WG reply keeps the existing progress-aware probe.

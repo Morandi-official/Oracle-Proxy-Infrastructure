@@ -24,10 +24,14 @@ internal static class NativeUdpPortPolicy
             if(state["tunnel"]?["native_udp_ports"] is not JsonArray available || !available.Any(p=>p?.GetValue<int>()==secret.NativeUdpPortPreference))throw new IOException("NATIVE_UDP_PORT_NOT_AVAILABLE");
             return [secret.NativeUdpPortPreference];
         }
-        bool available443=state["tunnel"]?["native_udp_ports"] is JsonArray ports && ports.Any(n=>n?.GetValue<int>()==443);
-        if(endpointPort!=51820 || !available443)return [endpointPort];
-        bool cached=secret.CarrierHintUntil>DateTimeOffset.UtcNow.ToUnixTimeSeconds() && secret.CarrierNetworkHash==CarrierMemory.NetworkHash(state);
-        if(secret.NativeUdpAdaptive && TransportPolicy.Native8443Available(state))return cached && secret.NativeUdpPortHint==8443?[8443,443]:[443,8443];
-        return cached && secret.NativeUdpPortHint==443?[443,51820]:[51820,443];
+        if(endpointPort!=51820 || state["tunnel"]?["native_udp_ports"] is not JsonArray advertised)return [endpointPort];
+        var ports=new List<int>{endpointPort};
+        if(secret.NativeUdpAdaptive && advertised.Any(port=>port?.GetValue<int>()==8443))ports.Add(8443);
+        if(advertised.Any(port=>port?.GetValue<int>()==443))ports.Add(443);
+        int hintIndex=ports.IndexOf(secret.NativeUdpPortHint);
+        if(hintIndex>0 && secret.CarrierHintUntil>DateTimeOffset.UtcNow.ToUnixTimeSeconds() && secret.CarrierNetworkHash==CarrierMemory.NetworkHash(state)){
+            ports.RemoveAt(hintIndex);ports.Insert(0,secret.NativeUdpPortHint);
+        }
+        return ports.ToArray();
     }
 }

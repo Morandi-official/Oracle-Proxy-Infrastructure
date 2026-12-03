@@ -329,17 +329,17 @@ func (c *nativeConn) Write(b []byte) (int, error) {
 		i = 0
 	}
 	c.sentIndex = i % len(c.sockets)
-	n, err := c.writePacket(c.sentIndex, b)
-	if err != nil && n == 0 && b[0] == 1 && len(c.sockets) > 1 {
-		// A synchronous failure sent none of THIS initiation. Try the
-		// other socket now: returning the first error would make ClientBind
-		// close both sockets and restart forever on the same blocked port.
-		c.attempt = i + 1
-		fmt.Fprintf(os.Stderr, "CARRIER_NATIVE_TRY_%d\n", c.ports[c.attempt%len(c.sockets)])
+	for tried := 1; ; tried++ {
+		n, err := c.writePacket(c.sentIndex, b)
+		if err == nil || n != 0 || b[0] != 1 || tried == len(c.sockets) {
+			return n, err
+		}
+		// A synchronous failure sent none of this initiation. Advance only
+		// in that case. A sent initiation always waits for a fresh WG retry.
+		c.attempt = i + tried
 		c.sentIndex = c.attempt % len(c.sockets)
-		return c.writePacket(c.sentIndex, b)
+		fmt.Fprintf(os.Stderr, "CARRIER_NATIVE_TRY_%d\n", c.ports[c.sentIndex])
 	}
-	return n, err
 }
 func (c *nativeConn) writePacket(index int, b []byte) (int, error) {
 	n, err := c.sockets[index].Write(b)

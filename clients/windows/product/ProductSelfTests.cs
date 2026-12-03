@@ -20,6 +20,10 @@ internal static class ProductSelfTests
         var secret=new DurableState{PrivateKey=Convert.ToBase64String(key),UuPaths=[@"E:\Different\GameViewer\GameViewer.exe"]};
         var config=CoreConfig.Build(state,secret,"synthetic-only");
         if(config["dns"]?["strategy"]?.GetValue<string>()!="ipv4_only" || !GitHubDiagnostics.LocalOverride([System.Net.IPAddress.Loopback]) || !GitHubDiagnostics.LocalOverride([System.Net.IPAddress.IPv6Loopback]) || GitHubDiagnostics.LocalOverride([System.Net.IPAddress.Parse("185.199.108.133")]))return false;
+        var dns=config["dns"]!;
+        if(!dns["servers"]!.AsArray().Select(server=>server!["detour"]!.GetValue<string>()).SequenceEqual(new[]{"oracle-wireguard","oracle-wireguard"}) ||
+            dns["final"]!.GetValue<string>()!="vpn-dns-fallback" || dns["servers"]![1]!["tls"]!["server_name"]!.GetValue<string>()!="dns10.quad9.net" ||
+            dns["rules"]![0]!["timeout"]!.GetValue<string>()!="2s" || dns["rules"]![2]!["response_rcode"]!.GetValue<string>()!="NXDOMAIN")return false;
         if(config["route"]?["final"]?.GetValue<string>()!="oracle-wireguard" || !System.Text.RegularExpressions.Regex.IsMatch(secret.UuPaths[0].ToLowerInvariant(),config["route"]!["rules"]![0]!["process_path_regex"]![0]!.GetValue<string>()))return false;
         if(config["endpoints"]?[0]?["peers"]?[0]?["port"]?.GetValue<int>()!=51820)return false;
         state["tunnel"]!["native_udp_ports"]=new JsonArray(51820,443);
@@ -31,18 +35,24 @@ internal static class ProductSelfTests
         if(CoreConfig.Build(state,secret,"synthetic-only")["outbounds"]?[1]?["ports"]?[0]?.GetValue<int>()!=51820)return false;
         state["tunnel"]!["native_udp_ports"]=new JsonArray(51820,443,8443);
         bool Ports(params int[] expected)=>CoreConfig.Build(state,secret,"synthetic-only")["outbounds"]![1]!["ports"]!.AsArray().Select(n=>n!.GetValue<int>()).SequenceEqual(expected);
-        if(!Ports(443,8443))return false;
+        if(!Ports(51820,8443,443))return false;
         secret.CarrierHintUntil=DateTimeOffset.UtcNow.AddMinutes(1).ToUnixTimeSeconds();secret.NativeUdpPortHint=8443;secret.CarrierNetworkHash=CarrierMemory.NetworkHash(state);
-        if(!Ports(8443,443))return false;
+        if(!Ports(8443,51820,443))return false;
+        secret.NativeUdpPortHint=443;
+        if(!Ports(443,51820,8443))return false;
         secret.CarrierNetworkHash="another-network";
-        if(!Ports(443,8443))return false;
+        if(!Ports(51820,8443,443))return false;
         secret.CarrierNetworkHash=CarrierMemory.NetworkHash(state);secret.NativeUdpPortPreference=8443;
         if(!Ports(8443))return false;
         secret.NativeUdpAdaptive=false;
-        if(!NativeUdpPortPolicy.Upgrade(secret) || !secret.NativeUdpAdaptive || secret.NativeUdpPortPreference!=0 || secret.CarrierHintUntil!=0 || !Ports(443,8443))return false;
+        if(!NativeUdpPortPolicy.Upgrade(secret) || !secret.NativeUdpAdaptive || secret.NativeUdpPortPreference!=0 || secret.CarrierHintUntil!=0 || !Ports(51820,8443,443))return false;
         secret.NativeUdpPortPreference=8443;secret.NativeUdpAdaptive=false;
         if(NativeUdpPortPolicy.Upgrade(secret) || secret.NativeUdpAdaptive || !Ports(8443))return false;
         secret.NativeUdpPortPreference=0;secret.CarrierHintUntil=0;
+        if(!Ports(51820,443))return false;
+        secret.NativeUdpAdaptive=true;
+        state["tunnel"]!["native_udp_ports"]=new JsonArray(51820,8443);
+        if(!Ports(51820,8443))return false;
         var fresh=new DurableState();if(!NativeUdpPortPolicy.Upgrade(fresh) || fresh.NativeUdpPortPreference!=0 || fresh.NativeUdpPortPolicyVersion!=1)return false;
         state["tunnel"]!["native_udp_ports"]=new JsonArray(51820,443);
         // Deprecated metadata can still be present in a remembered profile.

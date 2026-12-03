@@ -77,8 +77,8 @@ func TestNativeUDPRebindKeepsExistingWireGuardSessionData(t *testing.T) {
 }
 
 func TestNativeUDPPrimaryAndBlockedPrimarySecondary(t *testing.T) {
-	for _, ports := range [][]uint16{{51820, 443}, {443, 8443}, {8443, 443}} {
-		t.Run(fmt.Sprintf("ports_%d_%d", ports[0], ports[1]), func(t *testing.T) {
+	for _, ports := range [][]uint16{{51820, 443}, {443, 8443}, {8443, 443}, {51820, 8443, 443}} {
+		t.Run(fmt.Sprintf("ports_%v", ports), func(t *testing.T) {
 			testNativePortFailover(t, ports)
 		})
 	}
@@ -88,10 +88,11 @@ func testNativePortFailover(t *testing.T, ports []uint16) {
 	for _, loss := range []int{0, 1, 2, 3, 4} {
 		t.Run([]string{"primary", "primary_request_lost", "primary_reply_lost_shared_replay_guard", "late_obsolete_primary_reply", "synchronous_primary_send_denied"}[loss], func(t *testing.T) {
 			var replay sync.Mutex
-			seen := make(map[string]bool)
+			seen := make(map[string]int)
+			replayedAcrossPorts := false
 			var sockets []net.Conn
 			var servers []*net.UDPConn
-			for i := 0; i < 2; i++ {
+			for i := range ports {
 				s, e := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 				if e != nil {
 					t.Fatal(e)
@@ -101,7 +102,7 @@ func testNativePortFailover(t *testing.T, ports []uint16) {
 				if e != nil {
 					t.Fatal(e)
 				}
-				if i == 0 && loss == 4 {
+				if i < len(ports)-1 && loss == 4 {
 					sockets = append(sockets, deniedNativeWrite{c})
 				} else {
 					sockets = append(sockets, c)
@@ -113,16 +114,17 @@ func testNativePortFailover(t *testing.T, ports []uint16) {
 						if e != nil {
 							return
 						}
-						if i == 0 && loss == 1 {
+						if i < len(ports)-1 && loss == 1 {
 							continue
 						}
 						// Both aliases reach ONE WG peer. A lost response does
 						// not permit an already accepted initiation to be replayed.
 						replay.Lock()
-						duplicate := seen[string(b[:n])]
-						seen[string(b[:n])] = true
+						previous, duplicate := seen[string(b[:n])]
+						replayedAcrossPorts = replayedAcrossPorts || (duplicate && previous != i)
+						seen[string(b[:n])] = i
 						replay.Unlock()
-						if duplicate || (i == 0 && loss == 2) {
+						if duplicate || (i < len(ports)-1 && loss == 2) {
 							continue
 						}
 						response := make([]byte, 92)
@@ -159,9 +161,15 @@ func testNativePortFailover(t *testing.T, ports []uint16) {
 					time.Sleep(50 * time.Millisecond)
 					c.Write(packet) // byte-identical retransmit cannot race ports
 					time.Sleep(150 * time.Millisecond)
-					retry := append([]byte(nil), packet...)
-					retry[4] = 1
-					c.Write(retry)
+					for i := 1; i < len(ports); i++ {
+						retry := append([]byte(nil), packet...)
+						retry[4] = byte(i)
+						c.Write(retry)
+						if loss == 3 {
+							return // only the obsolete first reply is delayed past the retry
+						}
+						time.Sleep(50 * time.Millisecond)
+					}
 				}()
 			}
 			b := make([]byte, 4096)
@@ -170,11 +178,19 @@ func testNativePortFailover(t *testing.T, ports []uint16) {
 				t.Fatal("no handshake response", e)
 			}
 			want := 0
-			if loss > 0 {
+			if loss == 3 {
 				want = 1
+			} else if loss > 0 {
+				want = len(ports) - 1
 			}
 			if c.winner != want || time.Since(start) > time.Second {
 				t.Fatal("wrong native port", c.winner)
+			}
+			replay.Lock()
+			replayed := replayedAcrossPorts
+			replay.Unlock()
+			if replayed {
+				t.Fatal("a sent initiation was replayed across ports")
 			}
 			if !bytes.Equal(packet[:4], []byte{1, 0, 0, 0}) {
 				t.Fatal("WireGuard bytes modified")

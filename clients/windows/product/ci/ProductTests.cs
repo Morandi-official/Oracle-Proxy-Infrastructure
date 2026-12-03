@@ -242,6 +242,8 @@ internal static class ProductTests
         foreach(string error in new[]{"NATIVE_UDP_51820_READ_ERROR_10054","NATIVE_UDP_443_WRITE_ERROR_10040","NATIVE_UDP_8443_SOCKET_BUFFER_ERROR_10022"}){
             var socket=new NativeUdpEvidence();socket.Record("NATIVE_UDP_51820_SEND_INIT");socket.Record("NATIVE_UDP_443_SEND_INIT");
             if(!socket.Record(error) || !Baseline(socket.Snapshot()))return false;
+            if(UdpRetryPolicy.ShouldRetry(false,false,socket.Snapshot(),2,10666,false,3) ||
+                !UdpRetryPolicy.ShouldRetry(false,false,socket.Snapshot(),2,12000,true,3))return false;
         }
         foreach(var malformed in new JsonObject[]{
             new(){["51820"]=new JsonObject{["tx_initiations"]=2,["sender_indices"]=new JsonArray("123")}},

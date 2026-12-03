@@ -840,22 +840,22 @@ internal static class OracleAcceptance
                 var blocked=await ControlPipe.Send("Connect");
                 Check(blocked["ok"]?.GetValue<bool>()==false && blocked["error"]?.GetValue<string>()=="UU_MAINTENANCE_BUSY" && blocked["mode"]?.GetValue<string>()=="disconnected" && blocked["intent"]?.GetValue<bool>()==false,"REAL_CONNECT_REFUSED_DURING_ELEVATED_UU_MAINTENANCE");
             }
-            stage="ADAPTIVE_UDP443_WITH_8443_BLOCKED";
+            stage="ADAPTIVE_UDP51820_WITH_443_BLOCKED";
             await Send("Disconnect");var adaptive=await Send("PreferUdpAdaptive");
             Check(adaptive["transport_preference"]?.GetValue<string>()=="auto" && adaptive["native_udp_adaptive"]?.GetValue<bool>()==true && adaptive["native_udp_port_preference"]?.GetValue<int>()==0,"REAL_AUTO_POLICY_HAS_NO_FIXED_NATIVE_PORT_PIN");
-            using(var alternateLoss=new InitialUdpLoss(native8443Only:true)){
+            using(var alternateLoss=new InitialUdpLoss(native443Only:true)){
                 var timer=Stopwatch.StartNew();await Send("Connect");var connected=await Connected();
-                SafeNativeState(connected,"ADAPTIVE_443");
-                Check(connected["transport"]?.GetValue<string>()=="wireguard-udp" && connected["native_udp_selected_port"]?.GetValue<int>()==443 && connected["transport_address"]?.GetValue<string>()=="141.147.78.44" && timer.ElapsedMilliseconds<6000 && await ExitIp()=="152.67.156.100" && await FreshDns() && await DualStackExit() && await Ipv6Stun(),"REAL_ADAPTIVE_NATIVE_UDP443_WHEN_UDP8443_IS_BLOCKED_WITH_DUALSTACK_EXIT_AND_DNS");
-                Check(connected["native_udp_attempt"]?["transport_address"]?.GetValue<string>()=="141.147.78.44" && connected["native_udp_attempt"]?["port_order"]?.GetValue<string>()=="443,8443","REAL_ADAPTIVE_NATIVE_DIAGNOSTICS_REPORT_ACTUAL_ADDRESS_AND_PORT_ORDER");
+                SafeNativeState(connected,"ADAPTIVE_51820");
+                Check(connected["transport"]?.GetValue<string>()=="wireguard-udp" && connected["native_udp_selected_port"]?.GetValue<int>()==51820 && connected["transport_address"]?.GetValue<string>()=="141.147.78.44" && timer.ElapsedMilliseconds<6000 && await ExitIp()=="152.67.156.100" && await FreshDns() && await DualStackExit() && await Ipv6Stun(),"REAL_ADAPTIVE_NATIVE_UDP51820_WITH_UDP443_BLOCKED_AND_DUALSTACK_EXIT_AND_DNS");
+                Check(connected["native_udp_attempt"]?["transport_address"]?.GetValue<string>()=="141.147.78.44" && connected["native_udp_attempt"]?["port_order"]?.GetValue<string>()=="51820,8443,443","REAL_ADAPTIVE_NATIVE_DIAGNOSTICS_REPORT_ACTUAL_ADDRESS_AND_PORT_ORDER");
             }
-            stage="ADAPTIVE_UDP8443_AFTER_FRESH_443_RETRY";
+            stage="ADAPTIVE_UDP8443_AFTER_FRESH_51820_RETRY";
             await Send("Disconnect");await Send("PreferUdpAdaptive");
-            using(var primaryLoss=new InitialUdpLoss(native443Only:true)){
+            using(var primaryLoss=new InitialUdpLoss(primaryOnly:true)){
                 var timer=Stopwatch.StartNew();await Send("Connect");var connected=await Connected();
-                Check(connected["transport"]?.GetValue<string>()=="wireguard-udp" && connected["native_udp_selected_port"]?.GetValue<int>()==8443 && timer.ElapsedMilliseconds<12000 && await ExitIp()=="152.67.156.100" && await FreshDns(),"REAL_ADAPTIVE_FRESH_WIREGUARD_HANDSHAKE_SELECTS_8443_WHEN_443_IS_BLOCKED");
+                Check(connected["transport"]?.GetValue<string>()=="wireguard-udp" && connected["native_udp_selected_port"]?.GetValue<int>()==8443 && timer.ElapsedMilliseconds<12000 && await ExitIp()=="152.67.156.100" && await FreshDns(),"REAL_ADAPTIVE_FRESH_WIREGUARD_HANDSHAKE_SELECTS_8443_WHEN_51820_IS_BLOCKED");
                 timer.Restart();uint prior=await ColdCore();var cached=await Connected();
-                Check(cached["core_pid"]?.GetValue<uint>()!=prior && cached["native_udp_selected_port"]?.GetValue<int>()==8443 && cached["native_udp_attempt"]?["port_order"]?.GetValue<string>()=="8443,443" && timer.ElapsedMilliseconds<4500 && await ExitIp()=="152.67.156.100","REAL_ADAPTIVE_NATIVE_PORT_MEMORY_SURVIVES_CORE_REPLACEMENT");
+                Check(cached["core_pid"]?.GetValue<uint>()!=prior && cached["native_udp_selected_port"]?.GetValue<int>()==8443 && cached["native_udp_attempt"]?["port_order"]?.GetValue<string>()=="8443,51820,443" && timer.ElapsedMilliseconds<4500 && await ExitIp()=="152.67.156.100","REAL_ADAPTIVE_NATIVE_PORT_MEMORY_SURVIVES_CORE_REPLACEMENT");
             }
             stage="EXPLICIT_AUTO_NATIVE8443_POLICY";
             await Send("Disconnect");var automatic8443=await Send("PreferUdp8443");

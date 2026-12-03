@@ -13,12 +13,13 @@ import sys
 import tempfile
 import time
 
-from issued_profile import download_profile, issued_profile, main
+from issued_profile import ANDROID_USER_AGENT, download_profile, issued_profile, main
 
 HOST = "lon.speedtest.clouvider.net"
 ORIGIN = "https://" + HOST + "/backend/"
-DOWNLOAD = 4 * 1024 * 1024
-UPLOAD = 2 * 1024 * 1024
+DOWNLOAD_MIB = 8
+DOWNLOAD = DOWNLOAD_MIB * 1024 * 1024
+UPLOAD = 4 * 1024 * 1024
 PROXY = ["--socks5", "127.0.0.1:7890", "--noproxy", ""]
 DIRECT = ["--noproxy", "*"]
 
@@ -55,7 +56,7 @@ def transfer(address, route, *, upload):
             "--data-binary", "@-", ORIGIN + "empty.php",
         ]
     else:
-        tail += ["--max-filesize", str(DOWNLOAD), ORIGIN + "garbage.php?ckSize=4"]
+        tail += ["--max-filesize", str(DOWNLOAD), ORIGIN + f"garbage.php?ckSize={DOWNLOAD_MIB}"]
     result = subprocess.run(
         [*curl_args(address, route), *tail], input=bytes(expected) if upload else None,
         capture_output=True, timeout=23,
@@ -112,6 +113,16 @@ def sample(address, route):
     return {direction: transfer(address, route, upload=direction == "up") for direction in ("down", "up")}
 
 
+def ipv4_trial(profile, mtu):
+    variant = deepcopy(profile)
+    node, = variant["proxies"]
+    node.pop("ipv6", None)
+    node["allowed-ips"] = ["0.0.0.0/0"]
+    node["mtu"] = mtu
+    variant["ipv6"] = variant["dns"]["ipv6"] = False
+    return variant
+
+
 def measure(admin, account_id, expected_exit, listen_port):
     binary = str(Path(sys.argv[1]).resolve())
     addresses = socket.getaddrinfo(HOST, 443, family=socket.AF_INET, type=socket.SOCK_STREAM)
@@ -119,29 +130,30 @@ def measure(admin, account_id, expected_exit, listen_port):
     if str(verify_exit(address, DIRECT)) == expected_exit:
         raise RuntimeError("BENCHMARK_DIRECT_EXIT_EQUALS_ORACLE")
     print(f"FLCLASH_FIXED_ORIGIN={HOST};ADDRESS={address};RATE_CEILING_MBPS=67.1", flush=True)
+    active = [user for user in admin.api("/api/control")["users"] if user.get("status") == "active"]
+    print("FLCLASH_THROUGHPUT_ACCOUNT_RATE_COUNTS=" + json.dumps({
+        key: sum(bool((user.get("rate") or {}).get(key)) for user in active)
+        for key in ("download_bps", "upload_bps")
+    }), flush=True)
     rows = {}
     with issued_profile(admin, account_id) as (url, profile_id):
-        baseline = download_profile(url, profile_id)
-        alternate = download_profile(url, profile_id, options={"udp": "8443"})
-        for profile in (baseline, alternate):
-            if len(profile["proxies"]) != 1 or profile["rules"] != ["MATCH,Proxy UDP"]:
-                raise RuntimeError("BENCHMARK_SINGLE_FULL_TUNNEL_REQUIRED")
-            if profile["proxies"][0]["server"] != expected_exit:
-                raise RuntimeError("BENCHMARK_ENDPOINT_CHANGED")
-            profile["tun"]["enable"] = False
-        if baseline["proxies"][0]["port"] != listen_port or alternate["proxies"][0]["port"] != 8443:
-            raise RuntimeError("BENCHMARK_PORT_MISMATCH")
-        expected_alternate = deepcopy(baseline)
-        expected_alternate["proxies"][0]["port"] = 8443
-        if alternate != expected_alternate:
-            raise RuntimeError("BENCHMARK_ALTERNATE_PROFILE_CHANGED_UNRELATED_SETTINGS")
-        small = deepcopy(baseline)
-        small["proxies"][0]["mtu"] = 1200
+        baseline = download_profile(url, profile_id, user_agent=ANDROID_USER_AGENT)
+        node, = baseline["proxies"]
+        guard = (
+            f'AND,((IN-TYPE,TUN),(NETWORK,UDP),(IP-CIDR,{expected_exit}/32,no-resolve),'
+            f'(DST-PORT,{listen_port}),(PROCESS-NAME,com.follow.clash)),DIRECT'
+        )
+        if baseline["rules"] != [guard, "MATCH,Proxy UDP"]:
+            raise RuntimeError("BENCHMARK_ANDROID_FULL_TUNNEL_REQUIRED")
+        if (node["server"], node["port"], node["mtu"]) != (expected_exit, listen_port, 1280):
+            raise RuntimeError("BENCHMARK_ENDPOINT_OR_MTU_MISMATCH")
+        baseline["tun"]["enable"] = False
         large = deepcopy(baseline)
         large["proxies"][0]["mtu"] = 1380
         trials = [
-            ("direct", None), ("51820_current", baseline), ("8443_current", alternate),
-            ("51820_trial_1200", small), ("51820_trial_1380", large),
+            ("direct", None), ("51820_current", baseline), ("51820_trial_1380", large),
+            ("51820_ipv4_1280", ipv4_trial(baseline, 1280)),
+            ("51820_ipv4_1200", ipv4_trial(baseline, 1200)),
         ]
         for round_index in range(3):
             for label, profile in trials[round_index:] + trials[:round_index]:
@@ -169,8 +181,8 @@ def measure(admin, account_id, expected_exit, listen_port):
 
 if __name__ == "__main__":
     try:
-        # Twelve serial tunneled transfers per direction, 72 MiB of payload.
-        main(measure, quota_bytes=96 * 1024 * 1024)
+        # Twelve serial tunneled transfers per direction, 144 MiB of payload.
+        main(measure, quota_bytes=192 * 1024 * 1024)
     except Exception as error:
         code = str(error)
         if not isinstance(error, RuntimeError) or not re.fullmatch(r"[A-Z0-9_]{1,80}", code):

@@ -15,6 +15,11 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 
 import java.io.IOException;
+import java.net.InetAddress;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.stream.Collectors;
 
 @RunWith(AndroidJUnit4.class)
 public final class TunnelProfileTest {
@@ -32,13 +37,26 @@ public final class TunnelProfileTest {
         TunnelProfile profile = read(tunnel, 8443);
         assertEquals(6, profile.candidates.size());
         assertEquals(PRIMARY + ":8443", profile.candidates.get(0).endpoint());
-        assertEquals(PRIMARY + ":443", profile.candidates.get(1).endpoint());
-        assertEquals(PRIMARY + ":51820", profile.candidates.get(2).endpoint());
+        assertEquals(PRIMARY + ":51820", profile.candidates.get(1).endpoint());
+        assertEquals(PRIMARY + ":443", profile.candidates.get(2).endpoint());
         assertEquals(BACKUP + ":8443", profile.candidates.get(3).endpoint());
         assertEquals(primaryKey, profile.candidates.get(0).key.toBase64());
         assertEquals(backupKey, profile.candidates.get(3).key.toBase64());
         assertEquals(PRIMARY, profile.candidates.get(0).exit);
         assertEquals(BACKUP, profile.candidates.get(3).exit);
+    }
+
+    @Test public void autoPortPrefersAdvertisedListenerAndKeepsManualPreference() throws Exception {
+        String key = TunnelEngine.publicKey(TunnelEngine.generatePrivateKey());
+        JSONObject tunnel = tunnel(key).put("endpoint", PRIMARY + ":8443");
+        assertEquals(Arrays.asList(8443, 51820, 443), ports(read(tunnel, 0)));
+        assertEquals(Arrays.asList(443, 8443, 51820), ports(read(tunnel, 443)));
+
+        // Legacy or stale listener information can only reorder authorized ports.
+        assertEquals(Arrays.asList(51820, 8443, 443), ports(read(tunnel.put("endpoint", PRIMARY + ":53000"), 0)));
+        assertEquals(Arrays.asList(51820, 8443, 443), ports(read(tunnel.put("endpoint", "invalid"), 0)));
+        tunnel.put("native_udp_ports", new JSONArray().put(443).put(8443));
+        assertEquals(Arrays.asList(8443, 443), ports(read(tunnel.put("endpoint", PRIMARY + ":51820"), 0)));
     }
 
     @Test public void onlyUsesAdvertisedEndpointsAndPorts() throws Exception {
@@ -65,8 +83,7 @@ public final class TunnelProfileTest {
         assertTrue(blocked.ipv6Exit.isEmpty());
         assertEquals(1200, blockedConfig.getInterface().getMtu().get().intValue());
         assertEquals(privateKey, blockedConfig.getInterface().getKeyPair().getPrivateKey());
-        assertEquals("1.1.1.1", blockedConfig.getInterface().getDnsServers().iterator()
-                .next().getHostAddress());
+        assertEquals(Arrays.asList("1.1.1.1", "8.8.8.8"), dnsServers(blockedConfig));
 
         tunnel.put("ipv6_policy", "tunnel");
         tunnel.put("ipv6_egress", "2603:c020:c015:8100::10");
@@ -78,12 +95,25 @@ public final class TunnelProfileTest {
         assertEquals(2, dualConfig.getPeers().get(0).getAllowedIps().size());
 
         assertEquals(1280, dualConfig.getInterface().getMtu().get().intValue());
-        assertEquals(PRIMARY + ":443", dualConfig.getPeers().get(0).getEndpoint().get().toString());
+        assertEquals(PRIMARY + ":51820", dualConfig.getPeers().get(0).getEndpoint().get().toString());
         assertEquals(dual.candidates.get(0).key, dualConfig.getPeers().get(0).getPublicKey());
         assertEquals(25, dualConfig.getPeers().get(0).getPersistentKeepalive().get().intValue());
+        assertEquals(Arrays.asList("1.1.1.1", "8.8.8.8"), dnsServers(dualConfig));
 
         tunnel.put("allowed_ips", new JSONArray().put("10.77.0.0/24").put("::/0"));
         assertThrows(IOException.class, () -> read(tunnel, 0));
+    }
+
+    @Test public void preservesExplicitAccountDnsWithoutAddingPublicResolver() throws Exception {
+        Key privateKey = Key.fromBase64(TunnelEngine.generatePrivateKey());
+        JSONObject tunnel = tunnel(TunnelEngine.publicKey(privateKey.toBase64()));
+        TunnelProfile privateDns = read(tunnel.put("dns", new JSONArray().put("10.77.0.1")), 0);
+        assertEquals(Collections.singletonList("10.77.0.1"),
+                dnsServers(privateDns.wireGuardConfig(privateDns.candidates.get(0), privateKey)));
+
+        TunnelProfile explicit = read(tunnel.put("dns", new JSONArray().put("1.1.1.1").put("1.0.0.1")), 0);
+        assertEquals(Arrays.asList("1.1.1.1", "1.0.0.1"),
+                dnsServers(explicit.wireGuardConfig(explicit.candidates.get(0), privateKey)));
     }
 
     @Test public void rejectsInternalEndpointsAndMalformedProfilesInProduction() throws Exception {
@@ -99,6 +129,7 @@ public final class TunnelProfileTest {
     private static JSONObject tunnel(String key) throws Exception {
         return new JSONObject()
                 .put("transport_address", PRIMARY)
+                .put("endpoint", PRIMARY + ":51820")
                 .put("server_public_key", key)
                 .put("addresses", new JSONArray().put("10.77.0.2/32"))
                 .put("allowed_ips", new JSONArray().put("0.0.0.0/0"))
@@ -109,5 +140,14 @@ public final class TunnelProfileTest {
 
     private static TunnelProfile read(JSONObject tunnel, int port) throws Exception {
         return TunnelProfile.read(new JSONObject().put("tunnel", tunnel), port, false);
+    }
+
+    private static List<Integer> ports(TunnelProfile profile) {
+        return profile.candidates.stream().map(candidate -> candidate.port).collect(Collectors.toList());
+    }
+
+    private static List<String> dnsServers(Config config) {
+        return config.getInterface().getDnsServers().stream().map(InetAddress::getHostAddress)
+                .collect(Collectors.toList());
     }
 }

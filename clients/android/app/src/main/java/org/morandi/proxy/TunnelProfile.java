@@ -26,6 +26,9 @@ import java.util.List;
 import java.util.Set;
 
 final class TunnelProfile {
+    private static final String LEGACY_DNS = "1.1.1.1";
+    private static final String FALLBACK_DNS = "8.8.8.8";
+
     static final class Candidate {
         final String address;
         final int port;
@@ -47,8 +50,8 @@ final class TunnelProfile {
     final Set<InetAddress> interfaceAddresses;
     final List<Candidate> candidates;
     final String ipv6Exit;
+    final List<InetAddress> dnsServers;
     private final List<String> addresses;
-    private final List<InetAddress> dns;
     private final boolean dualStack;
 
     private TunnelProfile(List<String> addresses, Set<InetAddress> interfaceAddresses,
@@ -56,7 +59,7 @@ final class TunnelProfile {
                           String ipv6Exit) {
         this.addresses = addresses;
         this.interfaceAddresses = interfaceAddresses;
-        this.dns = dns;
+        this.dnsServers = Collections.unmodifiableList(dns);
         this.candidates = candidates;
         this.dualStack = dualStack;
         this.ipv6Exit = ipv6Exit;
@@ -104,6 +107,11 @@ final class TunnelProfile {
                 dns.add(parsed);
             }
             require(!dns.isEmpty());
+            if (dns.size() == 1 && LEGACY_DNS.equals(dns.get(0).getHostAddress())) {
+                // Older accounts advertise one public resolver. Android installs
+                // both on this VPN Network, covered by the same IPv4 default route.
+                dns.add(numeric(FALLBACK_DNS, false, true));
+            }
 
             String primary = numeric(tunnel.getString("transport_address"), false, !allowPrivate)
                     .getHostAddress();
@@ -128,7 +136,8 @@ final class TunnelProfile {
             }
             JSONObject endpointKeys = tunnel.optJSONObject("server_public_keys");
             require(endpointKeys != null || endpoints.size() == 1);
-            List<Integer> ports = orderedPorts(tunnel.getJSONArray("native_udp_ports"), preferredPort);
+            List<Integer> ports = orderedPorts(tunnel.getJSONArray("native_udp_ports"), preferredPort,
+                    listeningPort(tunnel.optString("endpoint")));
             List<Candidate> candidates = new ArrayList<>();
             for (String address : endpoints) {
                 Key key = Key.fromBase64(endpointKeys == null
@@ -147,7 +156,17 @@ final class TunnelProfile {
         }
     }
 
-    private static List<Integer> orderedPorts(JSONArray values, int preferred) throws JSONException {
+    private static int listeningPort(String endpoint) {
+        int separator = endpoint.lastIndexOf(':');
+        if (separator <= 0) {
+            return 0;
+        }
+        String port = endpoint.substring(separator + 1);
+        return port.matches("[0-9]{1,5}") ? Integer.parseInt(port) : 0;
+    }
+
+    private static List<Integer> orderedPorts(JSONArray values, int preferred, int listener)
+            throws JSONException {
         require(values.length() > 0 && values.length() <= 3);
         Set<Integer> advertised = new LinkedHashSet<>();
         for (int i = 0; i < values.length(); i++) {
@@ -157,11 +176,12 @@ final class TunnelProfile {
             require(port >= 1 && port <= 65535 && advertised.add((int) port));
         }
         List<Integer> ports = new ArrayList<>();
-        if (advertised.remove(preferred)) {
-            ports.add(preferred);
-        }
-        if (advertised.remove(443)) {
-            ports.add(443);
+        // Keep explicit choices first. Automatic mode prefers the kernel
+        // listener and the two reliable defaults over the redirected UDP 443.
+        for (int port : new int[]{preferred, listener, 51820, 8443}) {
+            if (advertised.remove(port)) {
+                ports.add(port);
+            }
         }
         ports.addAll(advertised);
         return ports;
@@ -172,7 +192,7 @@ final class TunnelProfile {
             Interface network = new Interface.Builder()
                     .setKeyPair(new KeyPair(key))
                     .parseAddresses(String.join(", ", addresses))
-                    .addDnsServers(dns)
+                    .addDnsServers(dnsServers)
                     .setMtu(dualStack ? 1280 : 1200)
                     .build();
             Peer peer = new Peer.Builder()

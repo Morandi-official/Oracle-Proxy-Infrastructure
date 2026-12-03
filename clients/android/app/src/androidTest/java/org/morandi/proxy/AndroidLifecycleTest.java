@@ -275,6 +275,8 @@ public final class AndroidLifecycleTest {
 
             PolicyGate pendingPrefetch = new PolicyGate();
             PolicyGate approvedPolicy = new PolicyGate();
+            controller.setPreferredPort(443);
+            await("explicit closed port selected", controller, () -> controller.snapshot().preferredPort == 443);
             api.policyGate.set(pendingPrefetch);
             try {
                 tap(instrumentation, activity, R.id.connect);
@@ -323,6 +325,8 @@ public final class AndroidLifecycleTest {
 
             int previousV4Proofs = verified4.get();
             int previousV6Proofs = verified6.get();
+            controller.setPreferredPort(0);
+            await("automatic port selection restored", controller, () -> controller.snapshot().preferredPort == 0);
             instrumentation.waitForIdleSync();
             tap(instrumentation, activity, R.id.connect);
             await("verified reconnect", controller, () -> "connected".equals(controller.snapshot().mode));

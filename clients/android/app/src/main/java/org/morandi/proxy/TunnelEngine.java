@@ -1055,7 +1055,8 @@ public final class TunnelEngine {
                 }
             }
         }
-        return ipv4Default && ipv6Default == !target.ipv6Exit.isEmpty();
+        return ipv4Default && ipv6Default == !target.ipv6Exit.isEmpty()
+                && links.getDnsServers().containsAll(target.dnsServers);
     }
 
     private static boolean cancelled(Callback callback) {

@@ -11,28 +11,8 @@ if (!$identity.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
     throw 'HOSTED_WINDOWS_ADMIN_REQUIRED'
 }
 
-Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
-Add-Type @'
-using System;
-using System.Runtime.InteropServices;
-public static class FlClashLabInput {
-    [DllImport("user32.dll")] private static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
-    [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
-    [DllImport("user32.dll")] private static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr childAfter, string className, string title);
-    public static void ToggleRunning() {
-        byte[] keys = { 0x11, 0x10, 0x78 }; // Ctrl+Shift+F9, set in the fixture's FlClash preferences.
-        foreach (byte key in keys) keybd_event(key, 0, 0, UIntPtr.Zero);
-        for (int i = keys.Length - 1; i >= 0; i--) keybd_event(keys[i], 0, 2, UIntPtr.Zero);
-    }
-    public static void Click(int x, int y) {
-        if (!SetCursorPos(x, y)) throw new System.InvalidOperationException("Cannot position the desktop pointer");
-        mouse_event(2, 0, 0, 0, UIntPtr.Zero);
-        mouse_event(4, 0, 0, 0, UIntPtr.Zero);
-    }
-}
-'@
+Add-Type -AssemblyName Accessibility,System.Drawing,System.Windows.Forms
+Add-Type -Path (Join-Path $PSScriptRoot 'StockUi.cs') -ReferencedAssemblies 'Accessibility.dll','System.Drawing.dll'
 
 $serviceName = 'FlClashHelperService'
 $tunName = 'FlClashStockLab'
@@ -80,32 +60,90 @@ function Get-LocalJson([string]$url) {
     return ($reply -join "`n") | ConvertFrom-Json
 }
 
-function Confirm-Import($app) {
-    $button = Wait-For 'STOCK_PROFILE_CONFIRMATION_UNAVAILABLE' 35 {
-        $app.Refresh()
-        if ($app.HasExited) { throw 'STOCK_FLCLASH_EXITED' }
-        if ($app.MainWindowHandle -eq [IntPtr]::Zero) { return }
-        try {
-            $view = [FlClashLabInput]::FindWindowEx($app.MainWindowHandle, [IntPtr]::Zero, 'FLUTTERVIEW', $null)
-            $name = [Windows.Automation.PropertyCondition]::new(
-                [Windows.Automation.AutomationElement]::NameProperty, 'Confirm')
-            foreach ($handle in @($view, $app.MainWindowHandle) | Where-Object { $_ -ne [IntPtr]::Zero }) {
-                $window = [Windows.Automation.AutomationElement]::FromHandle($handle)
-                $control = $window.FindFirst([Windows.Automation.TreeScope]::Descendants, $name)
-                if ($control -and $control.Current.IsEnabled -and !$control.Current.IsOffscreen) { return $control }
+function Get-StockControls($app) {
+    $app.Refresh()
+    if ($app.HasExited) { throw 'STOCK_FLCLASH_EXITED' }
+    if ($app.MainWindowHandle -ne [IntPtr]::Zero) { [FlClashLabInput]::Controls($app.MainWindowHandle) }
+}
+
+function Find-StockControl($controls, [string]$label, [int]$role = 0) {
+    $controls | Where-Object {
+        (!$role -or $_.Role -eq $role) -and (($_.Name -split '[\r\n]', 2)[0].Trim() -ieq $label)
+    } | Sort-Object @{Expression = 'HasAction'; Descending = $true} | Select-Object -First 1
+}
+
+function Invoke-StockImport($app, [string]$url) {
+    $onboarding = @{ Disclaimer = $false; DataNotice = $false }
+    $profiles = Wait-For 'STOCK_FLCLASH_PROFILES_UNAVAILABLE' 45 {
+        $controls = @(Get-StockControls $app)
+        $agree = Find-StockControl $controls 'Agree'
+        if ($agree) {
+            if (!$onboarding.Disclaimer) {
+                [FlClashLabInput]::Invoke($app.MainWindowHandle, $agree)
+                $onboarding.Disclaimer = $true
             }
-        } catch [Windows.Automation.ElementNotAvailableException] { return }
-    }
-    $pattern = $null
-    if ($button.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
-        ([Windows.Automation.InvokePattern]$pattern).Invoke()
-    } else {
-        $bounds = $button.Current.BoundingRectangle
-        if ($bounds.IsEmpty -or $bounds.Width -lt 1 -or $bounds.Height -lt 1) {
-            throw 'STOCK_PROFILE_CONFIRMATION_NOT_CLICKABLE'
+            return
         }
-        [FlClashLabInput]::Click([int]($bounds.Left + $bounds.Width / 2), [int]($bounds.Top + $bounds.Height / 2))
+        if (Find-StockControl $controls 'Data Collection Notice') {
+            $confirm = Find-StockControl $controls 'Confirm'
+            if ($confirm -and !$onboarding.DataNotice) {
+                [FlClashLabInput]::Invoke($app.MainWindowHandle, $confirm)
+                $onboarding.DataNotice = $true
+            }
+            return
+        }
+        Find-StockControl $controls 'Profiles'
     }
+    [FlClashLabInput]::Invoke($app.MainWindowHandle, $profiles)
+    $add = Wait-For 'STOCK_FLCLASH_ADD_PROFILE_UNAVAILABLE' 15 {
+        Find-StockControl @(Get-StockControls $app) 'Add Profile'
+    }
+    [FlClashLabInput]::Invoke($app.MainWindowHandle, $add)
+    $urlItem = Wait-For 'STOCK_FLCLASH_URL_IMPORT_UNAVAILABLE' 15 {
+        Find-StockControl @(Get-StockControls $app) 'URL'
+    }
+    [FlClashLabInput]::Invoke($app.MainWindowHandle, $urlItem)
+    $field = Wait-For 'STOCK_FLCLASH_URL_FIELD_UNAVAILABLE' 15 {
+        $controls = @(Get-StockControls $app)
+        if (Find-StockControl $controls 'Submit') {
+            $namedField = Find-StockControl $controls 'URL' 42
+            if ($namedField) { return $namedField }
+            $textFields = @($controls | Where-Object Role -eq 42)
+            if ($textFields.Count -eq 1) { return $textFields[0] }
+        }
+    }
+    [FlClashLabInput]::Click($app.MainWindowHandle, $field)
+    $null = Wait-For 'STOCK_FLCLASH_FOREGROUND_UNAVAILABLE' 4 {
+        [FlClashLabInput]::OwnsForeground($app.MainWindowHandle)
+    }
+    [Windows.Forms.Clipboard]::SetText($url)
+    try {
+        [FlClashLabInput]::Paste()
+        Start-Sleep -Milliseconds 400
+        $submit = Wait-For 'STOCK_FLCLASH_URL_SUBMIT_UNAVAILABLE' 10 {
+            Find-StockControl @(Get-StockControls $app) 'Submit'
+        }
+        [FlClashLabInput]::Invoke($app.MainWindowHandle, $submit)
+    } finally {
+        if ([Windows.Forms.Clipboard]::GetText() -ceq $url) { [Windows.Forms.Clipboard]::Clear() }
+    }
+}
+
+function Write-StockUiDiagnostic($app) {
+    if (!$app -or $app.HasExited) { return }
+    $app.Refresh()
+    $window = $app.MainWindowHandle
+    if ($window -eq [IntPtr]::Zero) { Write-Output 'FLCLASH_STOCK_WINDOW=missing'; return }
+    $controls = @(Get-StockControls $app)
+    $labels = @('Dashboard','Profiles','Add Profile','URL','Submit','Agree','Data Collection Notice',
+        'Confirm','Disclaimer','Startup failed','Import from URL') | Where-Object { Find-StockControl $controls $_ }
+    $roles = @($controls | Group-Object Role | ForEach-Object { "$($_.Name):$($_.Count)" }) -join ','
+    $title = if ($app.MainWindowTitle -eq 'FlClash') { 'FlClash' } else { 'other' }
+    $foreground = [FlClashLabInput]::OwnsForeground($window)
+    $visible = [FlClashLabInput]::IsVisible($window)
+    Write-Output "FLCLASH_STOCK_WINDOW=title:$title;foreground:$foreground;visible:$visible;msaa:$($controls.Count);roles:$roles;labels:$($labels -join ',')"
+    $imagePath = Join-Path $env:RUNNER_TEMP 'flclash-stock-ui-failure.png'
+    if ([FlClashLabInput]::Capture($window, $imagePath)) { Write-Output 'FLCLASH_STOCK_WINDOW_CAPTURE=PASS' }
 }
 
 function Measure-Transfer([string]$direction, [int]$round) {
@@ -199,8 +237,9 @@ try {
         throw 'EXISTING_FLCLASH_PROFILE_DIRECTORY'
     }
     $config = @{
-        appSettingProps = @{ locale = 'en'; autoCheckUpdate = $false; disclaimerAccepted = $true; minimizeOnExit = $false }
+        appSettingProps = @{ locale = 'en'; autoCheckUpdate = $false; minimizeOnExit = $false; showLabel = $true }
         networkProps = @{ systemProxy = $false }
+        windowProps = @{ width = 960; height = 640 }
         patchClashConfig = @{ tun = @{ enable = $true; device = $tunName; 'dns-hijack' = @() } }
         hotKeyActions = @(@{ action = 'start'; key = 458818; modifiers = @('control', 'shift') })
     }
@@ -247,10 +286,9 @@ try {
     }
 
     $stage = 'IMPORT'
-    $link = 'flclash://install-config?url=' + [Uri]::EscapeDataString($fixture.subscription_url)
-    $app = Start-Process -FilePath $appPath -WorkingDirectory $binary.DirectoryName -PassThru -ArgumentList $link `
+    $app = Start-Process -FilePath $appPath -WorkingDirectory $binary.DirectoryName -PassThru `
         -RedirectStandardOutput (Join-Path $scratch 'app.stdout') -RedirectStandardError (Join-Path $scratch 'app.stderr')
-    Confirm-Import $app
+    Invoke-StockImport $app $fixture.subscription_url
     $null = Wait-For 'STOCK_FLCLASH_PROFILE_NOT_IMPORTED' 20 {
         $directory = Join-Path $supportDir 'profiles'
         if (Test-Path -LiteralPath $directory) {
@@ -302,6 +340,10 @@ try {
     Write-Output 'FLCLASH_STOCK_WINDOWS_NORMAL_STOP=PASS'
 } catch {
     Write-Output "FLCLASH_STOCK_WINDOWS_FAILURE_STAGE=$stage"
+    if ($stage -in 'IMPORT','TUN','NORMAL_STOP') {
+        try { Write-StockUiDiagnostic $app }
+        catch { Write-Output "FLCLASH_STOCK_WINDOW_DIAGNOSTIC=$($_.Exception.GetType().Name)" }
+    }
     throw
 } finally {
     if ($app -and !$app.HasExited) {

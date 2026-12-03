@@ -20,7 +20,7 @@ from throughput import HOST as EXIT_CHECK_HOST, PROXY, running_core, verify_exit
 
 @contextmanager
 def relay(command, account_id, peer_key, password):
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           text=True) as child:
         ready = False
         try:
@@ -57,6 +57,13 @@ def relay(command, account_id, peer_key, password):
                 if rc != 0 or child.stdout.readline(2048).strip() != "PRIVATE_RELAY_CLEANUP=PASS":
                     raise RuntimeError("PRIVATE_RELAY_RETIREMENT_UNCONFIRMED")
                 print("PRIVATE_RELAY_CLEANUP=PASS", flush=True)
+            else:
+                for line in child.stdout.read(4096).splitlines():
+                    if re.fullmatch(r"PRIVATE_RELAY_ERROR=[A-Z0-9_]{1,90}", line):
+                        print(line, flush=True)
+                for line in child.stderr.read(4096).splitlines():
+                    if re.fullmatch(r"(?:RELAY_[A-Z0-9_]{1,90}|PROJECT_OPERATION_REJECTED_OR_UNAVAILABLE)", line):
+                        print("PRIVATE_RELAY_REMOTE_ERROR=" + line, flush=True)
 
 
 def profile_through_relay(baseline, password, receipt):

@@ -1,0 +1,37 @@
+name: Isolated FlClash WireGuard MTU A/B
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/flclash-mtu-lab.yml'
+      - 'ops/flclash-diagnosis/ci_mtu.py'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/flclash-mtu-lab.yml'
+      - 'ops/flclash-diagnosis/ci_mtu.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  isolated-ipv4:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install isolated fixture dependencies
+        run: sudo apt-get update && sudo apt-get install -y wireguard-tools nftables
+      - name: Verify pinned Mihomo binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          candidate="$RUNNER_TEMP/mihomo-1.19.33.gz"
+          curl --fail --location --retry 2 --max-time 90 -o "$candidate" https://github.com/MetaCubeX/mihomo/releases/download/v1.19.33/mihomo-linux-amd64-v1-v1.19.33.gz
+          printf '%s  %s\n' 8ec92e7b2fdc6b853ba00156bab7e4e965c8b0d843b8c4ac8ab98795f02ad524 "$candidate" | sha256sum --check --status
+          gzip -dc "$candidate" > "$RUNNER_TEMP/mihomo-1.19.33"
+          chmod 700 "$RUNNER_TEMP/mihomo-1.19.33"
+      - name: Measure 1280 and 1200 through the same disposable WireGuard peer
+        run: sudo env ORACLE_FLCLASH_DISPOSABLE_CI=1 unshare -n python3 -B ops/flclash-diagnosis/ci_mtu.py "$RUNNER_TEMP/mihomo-1.19.33"

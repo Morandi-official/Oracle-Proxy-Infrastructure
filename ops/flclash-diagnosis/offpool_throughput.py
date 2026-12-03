@@ -60,6 +60,13 @@ def measure(binary, command):
     if str(verify_exit(ADDRESS, DIRECT)) == expected:
         raise RuntimeError('OFFPOOL_CLIENT_DIRECT_ROUTE_NOT_INDEPENDENT')
     print('OFFPOOL_CLOUVIDER_DIRECT=' + json.dumps(sample(ADDRESS, DIRECT)), flush=True)
+    origin = subprocess.run(command, input='{"origin_direct":true}\n', text=True, capture_output=True, timeout=55)
+    if origin.returncode or len(origin.stdout) > 8192:
+        raise RuntimeError('OFFPOOL_ORACLE_DIRECT_REFERENCE_UNAVAILABLE')
+    reference = json.loads(origin.stdout)
+    if reference['family'] != 4:
+        raise RuntimeError('OFFPOOL_ORACLE_REFERENCE_UNVERIFIED')
+    print('OFFPOOL_ORACLE_DIRECT=' + json.dumps(reference), flush=True)
     private = subprocess.check_output(['wg', 'genkey'], text=True, timeout=5).strip()
     public = subprocess.check_output(['wg', 'pubkey'], input=private + '\n', text=True, timeout=5).strip()
     password = secrets.token_urlsafe(32)
@@ -71,11 +78,9 @@ def measure(binary, command):
         node, = original['proxies']
         node.update(ip=TEST_IP, server=expected)
         nested = profile_through_relay(original, password, receipt)
-        large_carrier = deepcopy(nested)
-        # This change is only on the client's private WireGuard layer. It
-        # allows a 1280-byte Hysteria QUIC payload plus its IPv4/UDP headers.
-        large_carrier['proxies'][0]['mtu'] = 1340
-        for index, profiles in enumerate(((nested, large_carrier), (large_carrier, nested)), 1):
+        paced = deepcopy(nested)
+        paced['proxies'][1].update(up='72 Mbps', down='62 Mbps')
+        for index, profiles in enumerate(((nested, paced), (paced, nested)), 1):
             for profile in profiles:
                 before = snapshot(child)
                 with running_core(binary, profile):
@@ -85,7 +90,7 @@ def measure(binary, command):
                 deltas = {key: after[key] - before[key] for key in ('rx', 'tx')}
                 if min(deltas.values()) <= 0:
                     raise RuntimeError('OFFPOOL_PEER_TRANSFER_NOT_OBSERVED')
-                arm = 'nested_1280' if profile is nested else 'nested_1340'
+                arm = 'nested_default' if profile is nested else 'nested_paced'
                 print('OFFPOOL_CLOUVIDER_SAMPLE=' + json.dumps({
                     'round': index, 'arm': arm, 'peer_bytes': deltas, **result,
                 }), flush=True)

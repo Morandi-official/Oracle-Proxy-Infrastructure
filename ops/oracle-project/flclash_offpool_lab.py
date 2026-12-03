@@ -255,6 +255,19 @@ def staging(request):
             print('PRIVATE_RELAY_CLEANUP=PASS', flush=True)
 
 
+def origin_direct():
+    if os.geteuid() != 0:
+        raise RuntimeError('OFFPOOL_ROOT_REQUIRED')
+    repo = SCRIPT.parents[2]
+    sys.path.insert(0, str(repo / 'ops/tailscale/deploy'))
+    import london_baseline
+    import vm_origin
+
+    (source, expected), _ = vm_origin.configured_addresses(repo / 'ops/network/endpoints.json')
+    payload = bytes(london_baseline.HTTP_UPLOAD)
+    return london_baseline.family_probe(source, expected, 'LIBRESPEED_HTTPS', payload, vm_origin)
+
+
 if __name__ == '__main__':
     os.umask(0o077)
     try:
@@ -267,6 +280,8 @@ if __name__ == '__main__':
             if line in (b'', b'{"inspect":true}'):
                 scope()
                 print('OFFPOOL_PREFLIGHT=PASS', flush=True)
+            elif line == b'{"origin_direct":true}':
+                print(json.dumps(origin_direct()), flush=True)
             else:
                 staging(json.loads(line))
         else:

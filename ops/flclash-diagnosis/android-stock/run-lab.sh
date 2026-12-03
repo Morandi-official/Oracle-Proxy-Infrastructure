@@ -128,6 +128,8 @@ fi
 "$adb" -s "$serial" shell settings put global animator_duration_scale 0
 "$adb" -s "$serial" install "$stock_apk"
 "$adb" -s "$serial" install "$probe_apk"
+# Bridge only the loopback subscription. Measurement and WireGuard use the emulator network.
+"$adb" -s "$serial" reverse tcp:18081 tcp:18081 >/dev/null
 printf 'STOCK_FLCLASH_ANDROID_ENV=version:0.8.96,api:29,abi:x86_64,kvm:true\n'
 
 if [[ $3 == smoke ]]; then

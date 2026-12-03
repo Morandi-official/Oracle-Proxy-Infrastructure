@@ -85,6 +85,7 @@ class State:
     def __init__(self, alias, subscription, peer_public):
         self.profile_path = f"/{alias}/{PROFILE_NAME}"
         self.subscription = json.dumps(subscription).encode("utf-8") + b"\n"
+        self.profile_requests = 0
         self.profile_served = False
         self.profile_official_ua = False
         self.peer_public = peer_public
@@ -107,7 +108,8 @@ class State:
 
     def status(self, run):
         with self.lock:
-            status = {"profile_served": self.profile_served, "profile_official_ua": self.profile_official_ua,
+            status = {"profile_requests": self.profile_requests, "profile_served": self.profile_served,
+                      "profile_official_ua": self.profile_official_ua,
                       "direct_source": ORIGIN, "vpn_source": PEER,
                       "sources": {source: data.copy() for source, data in self.runs.get(run, {}).items()}}
         return {**status, **peer_stats(self.peer_public)}
@@ -179,15 +181,16 @@ class Control(Handler):
             self.reply(200, json.dumps(self.state.status(run)).encode("utf-8"), "application/json")
         elif url.path == self.state.profile_path and not url.query:
             with self.state.lock:
+                self.state.profile_requests += 1
                 if self.state.profile_served:
                     self.reply(410)
                     return
+                self.state.profile_official_ua = self.headers.get("User-Agent") == STOCK_UA
                 self.reply(200, self.state.subscription, "application/yaml; charset=utf-8", (
                     ("Content-Disposition", f'attachment; filename="{PROFILE_NAME}"'),
                     ("Subscription-Userinfo", "upload=0; download=0; total=1073741824; expire=0"),
                 ))
                 self.state.profile_served = True
-                self.state.profile_official_ua = self.headers.get("User-Agent") == STOCK_UA
                 self.state.subscription = b""
         else:
             self.reply(404)

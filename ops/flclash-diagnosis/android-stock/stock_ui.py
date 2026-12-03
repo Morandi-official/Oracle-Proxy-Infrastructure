@@ -21,7 +21,9 @@ PROBE = "org.morandi.flclashlab"
 PROFILE = "FlClashLab.yaml"
 TAG = "FlClashLabProbe"
 LAYOUT_FILE = "/data/local/tmp/flclash-lab-layout.xml"
-UI_MARKERS = ("Disclaimer", "Agree", "Data Collection Notice", "Confirm", "Dashboard", "Profiles", "Add Profile")
+NO_PROFILE = "No profile, Please add a profile"
+UI_MARKERS = ("Disclaimer", "Agree", "Data Collection Notice", "Confirm", "Dashboard", "Profiles", "Add Profile",
+              NO_PROFILE, PROFILE)
 
 
 class LabFailure(RuntimeError):
@@ -108,7 +110,7 @@ class Android:
         print("STOCK_FLCLASH_UI_TIMEOUT=" + json.dumps(diagnostic), flush=True)
         raise LabFailure(f"Stock FlClash did not show {description}")
 
-    def prepare(self, asset):
+    def confirm_subscription(self, asset):
         version = self.shell("dumpsys", "package", FLCLASH)
         if not re.search(r"(?m)^\s*versionName=0\.8\.96\s*$", version):
             raise LabFailure("Installed FlClash is not version 0.8.96")
@@ -139,13 +141,34 @@ class Android:
         )
         self.tap(confirm)
         print("STOCK_FLCLASH_SUBSCRIPTION=CONFIRMED", flush=True)
-        self.tap(self.wait_ui(lambda nodes: find_tab(nodes, "Profiles"), "the Profiles tab"))
 
+    def select_profile(self):
         def profile_card(nodes):
-            return next((node for node in nodes if label(node).split("\n", 1)[0] == PROFILE), None)
+            return find_title(nodes, PROFILE)
 
-        self.tap(self.wait_ui(profile_card, "the imported lab profile"))
+        # The stock link handler navigates to Profiles before downloading and validating the file.
+        try:
+            self.tap(self.wait_ui(profile_card, "the imported lab profile"))
+        except LabFailure:
+            self.report_import_errors()
+            raise
         self.tap(self.wait_ui(lambda nodes: find_tab(nodes, "Dashboard"), "the Dashboard tab after import"))
+
+    def report_import_errors(self):
+        try:
+            output = self.command("logcat", "-d", "-v", "raw", "-s", "flutter:V", "*:S")
+        except LabFailure:
+            return
+        classes = {
+            "download": r"getFileResponseForUrl error",
+            "connection_refused": r"connection refused",
+            "network_unreachable": r"network is unreachable|no route to host",
+            "timeout": r"timed out|connection timeout",
+            "http_status": r"badResponse|status code of [45]\d\d",
+            "validation": r"Add Profile ===> .*?(?:yaml|parse|proxy|unmarshal|invalid)",
+        }
+        detected = [name for name, pattern in classes.items() if re.search(pattern, output, re.IGNORECASE)]
+        print("STOCK_FLCLASH_IMPORT_ERRORS=" + json.dumps(detected), flush=True)
 
     def vpn_connected(self):
         dump = self.shell("dumpsys", "connectivity")
@@ -201,6 +224,14 @@ class Fixture:
     def status(self, run):
         with self.client.open(self.origin + "/status?" + urlencode({"run": run}), timeout=5) as response:
             return json.load(response)
+
+    def await_profile(self):
+        deadline = time.monotonic() + 30
+        while True:
+            status = self.status("profile-import")
+            if status["profile_served"] or time.monotonic() >= deadline:
+                return {key: status[key] for key in ("profile_requests", "profile_served", "profile_official_ua")}
+            time.sleep(0.3)
 
     def await_receiver(self, run, source, expected_bytes):
         deadline = time.monotonic() + 6
@@ -260,10 +291,13 @@ def main():
         raise LabFailure("Invalid one-use subscription alias")
     android = Android(args.adb, args.serial)
     fixture = Fixture(args.fixture_origin)
-    android.prepare(f"http://10.0.2.2:18081/{alias}/{PROFILE}")
-    imported = fixture.status("profile-import")
-    if not (imported["profile_served"] and imported["profile_official_ua"]):
-        raise LabFailure("The fixture did not observe the official FlClash subscription request")
+    android.confirm_subscription(f"http://127.0.0.1:18081/{alias}/{PROFILE}")
+    receipt = fixture.await_profile()
+    print("STOCK_FLCLASH_SUBSCRIPTION_HTTP=" + json.dumps(receipt), flush=True)
+    if not (receipt["profile_served"] and receipt["profile_official_ua"]):
+        android.report_import_errors()
+        raise LabFailure("The fixture did not serve the subscription to the official FlClash user agent")
+    android.select_profile()
     print("STOCK_FLCLASH_PROFILE_IMPORT=PASS", flush=True)
     rows = []
     try:

@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import ipaddress
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -96,11 +97,40 @@ def measure(binary, command):
                 }), flush=True)
 
 
+def measure_direct_hysteria(binary, command):
+    catalog = json.loads((Path(__file__).resolve().parents[2] / 'ops/network/endpoints.json').read_bytes())
+    expected = catalog['primary']['public_ipv4']
+    if public_address(HOST, 443) != ADDRESS:
+        raise RuntimeError('OFFPOOL_FIXED_TEST_ORIGIN_CHANGED')
+    direct = verify_exit(ADDRESS, DIRECT)
+    if str(direct) == expected:
+        raise RuntimeError('OFFPOOL_CLIENT_DIRECT_ROUTE_NOT_INDEPENDENT')
+    print('OFFPOOL_CLOUVIDER_DIRECT=' + json.dumps(sample(ADDRESS, DIRECT)), flush=True)
+    password = secrets.token_urlsafe(32)
+    with relay(command, {'direct_source': str(direct), 'password': password}, port=8443) as (receipt, _):
+        if receipt['gateway'] != expected:
+            raise RuntimeError('OFFPOOL_RELAY_IDENTITY_UNVERIFIED')
+        node = {'name': 'Benchmark', 'type': 'hysteria2', 'server': expected, 'port': 8443,
+                'password': password, 'sni': 'oracle-flclash-relay.invalid', 'fingerprint': receipt['fingerprint'],
+                'skip-cert-verify': False}
+        baseline = {'mixed-port': 7890, 'allow-lan': False, 'bind-address': '127.0.0.1', 'ipv6': False,
+                    'mode': 'rule', 'tun': {'enable': False}, 'experimental': {'quic-go-disable-gso': True},
+                    'proxies': [node], 'rules': ['MATCH,Benchmark']}
+        paced = deepcopy(baseline)
+        paced['proxies'][0].update(up='72 Mbps', down='62 Mbps')
+        for arm, profile in (('direct_hysteria_default', baseline), ('direct_hysteria_paced', paced)):
+            with running_core(binary, profile):
+                verify_exit(ADDRESS, PROXY, expected)
+                result = sample(ADDRESS, PROXY)
+            print('OFFPOOL_CLOUVIDER_SAMPLE=' + json.dumps({'arm': arm, **result}), flush=True)
+
+
 if __name__ == '__main__':
     try:
         if len(sys.argv) < 4 or not re.fullmatch(r'preflight [a-f0-9]{40}', sys.argv[-1]):
             raise RuntimeError('OFFPOOL_PINNED_PREFLIGHT_REQUIRED')
-        measure(str(Path(sys.argv[1]).resolve()), sys.argv[2:])
+        test = measure_direct_hysteria if os.environ.get('BENCHMARK_ORIGIN') == 'private-direct-hysteria' else measure
+        test(str(Path(sys.argv[1]).resolve()), sys.argv[2:])
     except Exception as error:
         code = str(error)
         if not isinstance(error, RuntimeError) or not re.fullmatch(r'[A-Z0-9_]{1,90}', code):

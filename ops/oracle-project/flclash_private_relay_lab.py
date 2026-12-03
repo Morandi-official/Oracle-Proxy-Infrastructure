@@ -269,8 +269,8 @@ def install_firewall(unit, address_set, gateway, source):
         raise RuntimeError('RELAY_FIREWALL_ORDER_UNVERIFIED')
 
 
-def socket_rows():
-    return run(['ss', '-H', '-u', '-a', '-n', '-p', 'sport', '=', ':' + str(PORT)]).stdout.splitlines()
+def socket_rows(port=PORT):
+    return run(['ss', '-H', '-u', '-a', '-n', '-p', 'sport', '=', ':' + str(port)]).stdout.splitlines()
 
 
 class BpfQuery(ctypes.Structure):
@@ -296,8 +296,9 @@ def verify_service_network_filter(unit):
         os.close(descriptor)
 
 
-def start_service(directory, unit, executable, config, credentials, gateway, source):
+def start_service(directory, unit, executable, config, credentials, gateway, source, *, port=PORT):
     config['listeners'][0]['listen'] = gateway
+    config['listeners'][0]['port'] = port
     config_file = directory / 'relay.json'
     config_file.write_text(json.dumps(config))
     engine_log = directory / 'engine.log'
@@ -327,9 +328,9 @@ def start_service(directory, unit, executable, config, credentials, gateway, sou
     end = time.monotonic() + 7
     while time.monotonic() < end:
         main_pid = run(['systemctl', 'show', '-p', 'MainPID', '--value', unit]).stdout.strip()
-        rows = socket_rows()
+        rows = socket_rows(port)
         if (main_pid.isdecimal() and int(main_pid) > 1 and len(rows) == 1
-                and f'{gateway}:{PORT}' in rows[0].split() and re.search(r'\bpid=' + main_pid + r'(?=[,)\s])', rows[0])):
+                and f'{gateway}:{port}' in rows[0].split() and re.search(r'\bpid=' + main_pid + r'(?=[,)\s])', rows[0])):
             status = (Path('/proc') / main_pid / 'status').read_text()
             uid = re.search(r'^Uid:\s+\d+\s+(\d+)', status, re.MULTILINE)
             if uid and int(uid[1]) > 0 and re.search(r'^CapEff:\s+0+$', status, re.MULTILINE):
@@ -350,7 +351,7 @@ def start_service(directory, unit, executable, config, credentials, gateway, sou
         if any(phrase in diagnostic for phrase in phrases):
             raise RuntimeError('RELAY_ENGINE_' + category)
     if re.fullmatch(r'[A-Z]{1,16}', state) and re.fullmatch(r'\d{1,4}', code):
-        raise RuntimeError(f'RELAY_LISTENER_{state}_EXIT_{code}_SOCKETS_{min(len(socket_rows()), 9)}')
+        raise RuntimeError(f'RELAY_LISTENER_{state}_EXIT_{code}_SOCKETS_{min(len(socket_rows(port)), 9)}')
     raise RuntimeError('RELAY_PRIVATE_LISTENER_UNVERIFIED')
 
 

@@ -12,7 +12,7 @@ on:
       origin:
         description: Fixed speed-test origin
         type: choice
-        options: [giant, clouvider, private-relay, private-offpool]
+        options: [giant, clouvider, private-relay, private-offpool, private-direct-hysteria]
         default: giant
 permissions:
   contents: read
@@ -50,7 +50,7 @@ jobs:
           git apply --unidiff-zero "$GITHUB_WORKSPACE/ops/flclash-diagnosis/flclash-0896-headless-listeners.patch"
           go build -mod=readonly -tags with_gvisor -trimpath -o "$RUNNER_TEMP/flclash-0896-core" .
       - name: Compare direct service and serial issued profile variants
-        if: inputs.origin != 'private-relay' && inputs.origin != 'private-offpool'
+        if: inputs.origin != 'private-relay' && inputs.origin != 'private-offpool' && inputs.origin != 'private-direct-hysteria'
         env:
           ADMIN_LOCAL_ACCEPTANCE_USERNAME: ${{ secrets.ORACLE_ADMIN_LOCAL_USERNAME }}
           ADMIN_LOCAL_ACCEPTANCE_PASSWORD: ${{ secrets.ORACLE_ADMIN_LOCAL_PASSWORD }}
@@ -63,7 +63,7 @@ jobs:
           esac
           python3 "ops/flclash-diagnosis/$benchmark.py" "$RUNNER_TEMP/flclash-0896-core"
       - name: Compare WireGuard and the disposable private relay
-        if: github.ref == 'refs/heads/main' && (inputs.origin == 'private-relay' || inputs.origin == 'private-offpool')
+        if: github.ref == 'refs/heads/main' && (inputs.origin == 'private-relay' || inputs.origin == 'private-offpool' || inputs.origin == 'private-direct-hysteria')
         shell: bash
         env:
           ADMIN_LOCAL_ACCEPTANCE_USERNAME: ${{ inputs.origin == 'private-relay' && secrets.ORACLE_ADMIN_LOCAL_USERNAME || '' }}
@@ -90,7 +90,7 @@ jobs:
           select_proxy_ssh_endpoint oracle-project-ci "logs $GITHUB_SHA" "${SSH[@]}"
           case "$BENCHMARK_ORIGIN" in
             private-relay) benchmark=private_relay ;;
-            private-offpool) benchmark=offpool_throughput ;;
+            private-offpool|private-direct-hysteria) benchmark=offpool_throughput ;;
             *) exit 2 ;;
           esac
           python3 "ops/flclash-diagnosis/$benchmark.py" "$RUNNER_TEMP/flclash-0896-core" \

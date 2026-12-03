@@ -39,7 +39,7 @@ def verify_capacity(command):
 
 
 @contextmanager
-def relay(command, request):
+def relay(command, request, *, port=41829):
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           text=True) as child:
         ready = False
@@ -51,8 +51,10 @@ def relay(command, request):
             try:
                 receipt = json.loads(row)
                 ip = ipaddress.IPv4Address(receipt["gateway"])
-                if (receipt["status"] != "READY" or not ip.is_private or ip.is_loopback or ip.is_unspecified
-                        or receipt["port"] != 41829 or not re.fullmatch(r"[a-f0-9]{64}", receipt["fingerprint"])):
+                scope_verified = (ip.is_private and not ip.is_loopback and not ip.is_unspecified
+                                  if port == 41829 else ip.is_global)
+                if (receipt["status"] != "READY" or not scope_verified or receipt["port"] != port
+                        or not re.fullmatch(r"[a-f0-9]{64}", receipt["fingerprint"])):
                     raise ValueError
             except (KeyError, TypeError, ValueError):
                 if re.fullmatch(r"PRIVATE_RELAY_ERROR=[A-Z0-9_]{1,90}\n", row):

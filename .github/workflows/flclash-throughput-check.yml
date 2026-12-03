@@ -1,11 +1,19 @@
-name: Measure FlClash bulk throughput on one fixed origin
+name: Measure FlClash bulk throughput on a fixed origin
 on:
   push:
     branches: [main]
     paths:
       - .github/workflows/flclash-throughput-check.yml
       - ops/flclash-diagnosis/throughput.py
+      - ops/flclash-diagnosis/giant.py
       - ops/flclash-diagnosis/flclash-0896-headless-listeners.patch
+  workflow_dispatch:
+    inputs:
+      origin:
+        description: Fixed speed-test origin
+        type: choice
+        options: [giant, clouvider]
+        default: giant
 permissions:
   contents: read
 concurrency:
@@ -15,7 +23,7 @@ jobs:
   baseline:
     runs-on: ubuntu-24.04
     environment: oracle-ops
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,7 +37,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.4'
-          cache: false
+          cache-dependency-path: flclash-0896-core/go.sum
       - name: Build the FlClash v0.8.96 core with local CLI listeners
         working-directory: flclash-0896-core
         env:
@@ -45,4 +53,11 @@ jobs:
         env:
           ADMIN_LOCAL_ACCEPTANCE_USERNAME: ${{ secrets.ORACLE_ADMIN_LOCAL_USERNAME }}
           ADMIN_LOCAL_ACCEPTANCE_PASSWORD: ${{ secrets.ORACLE_ADMIN_LOCAL_PASSWORD }}
-        run: python3 ops/flclash-diagnosis/throughput.py "$RUNNER_TEMP/flclash-0896-core"
+          SPEEDTEST_ORIGIN: ${{ inputs.origin || 'giant' }}
+        run: |
+          case "$SPEEDTEST_ORIGIN" in
+            giant) benchmark=giant ;;
+            clouvider) benchmark=throughput ;;
+            *) exit 2 ;;
+          esac
+          python3 "ops/flclash-diagnosis/$benchmark.py" "$RUNNER_TEMP/flclash-0896-core"

@@ -810,20 +810,28 @@ def main(arguments):
     if os.geteuid() != 0 or len(arguments) != 2 or not re.fullmatch(r'[a-f0-9]{40}', arguments[1]):
         raise ValueError('ROOT_PROJECT_OPERATION_REQUIRED')
     operation, revision = arguments
+    request = (json.loads(Path(__file__).with_name('request.json').read_text())
+               if operation in ('install-runtime', 'rollback', 'deploy', 'preflight') else {})
+    relay_release = request == {'operation': 'deploy', 'request_id': 'flclash-hysteria2-rollout'}
+    if relay_release and operation in ('install-runtime', 'rollback'):
+        action = 'apply' if operation == 'install-runtime' else 'rollback'
+        run([sys.executable, '-I', '-B', str(Path(__file__).with_name('flclash_relay.py')), action, revision])
+        return
     if operation in ('deploy', 'preflight'):
-        request = json.loads(Path(__file__).with_name('request.json').read_text())
         spec = importlib.util.spec_from_file_location('enrollment_console', Path(__file__).with_name('enrollment_console.py'))
         console = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(console)
         if console.dispatch(host, operation, request, revision):
             return
-        if request.get('request_id')=='native-port-monitor-subscription-fix':
+        if request.get('request_id') == 'native-port-monitor-subscription-fix' or relay_release:
             # The existing web-only helper is loaded from the same sealed source.
             sys.modules['enrollment_console'] = console
             spec = importlib.util.spec_from_file_location('port_console', Path(__file__).with_name('port_console.py'))
             monitor = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(monitor)
             if monitor.dispatch(host, operation, request, revision):
+                if relay_release and operation == 'preflight':
+                    run([sys.executable, '-I', '-B', str(Path(__file__).with_name('flclash_relay.py')), 'inspect', revision])
                 return
     if operation == 'preflight':
         request=json.loads(Path(__file__).with_name('request.json').read_text())

@@ -1,0 +1,124 @@
+name: Verify and deploy the opt-in FlClash Hysteria2 service
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Separate FlClash relay operation
+        type: choice
+        options: [verify, deploy, rollback]
+        default: verify
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oracle-project-root-operations
+  cancel-in-progress: false
+
+jobs:
+  relay:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: oracle-ops
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - if: inputs.operation != 'rollback'
+        uses: actions/checkout@v4
+        with:
+          repository: chen08209/Clash.Meta
+          ref: 0f7f05adff5e2c49775a112dcfe05a6aa36fda0c
+          path: flclash-0896-core
+          persist-credentials: false
+      - if: inputs.operation != 'rollback'
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.4'
+          cache-dependency-path: |
+            ops/flclash-relay/go.sum
+            flclash-0896-core/go.sum
+      - name: Test the relay and build native and Oracle executables
+        if: inputs.operation != 'rollback'
+        working-directory: ops/flclash-relay
+        env:
+          CGO_ENABLED: '0'
+          GOTOOLCHAIN: local
+        run: |
+          set -euo pipefail
+          go test -mod=readonly ./...
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -p 'test_policy.py'
+          go build -mod=readonly -trimpath -o "$RUNNER_TEMP/flclash-relay-amd64" .
+          GOOS=linux GOARCH=arm64 go build -mod=readonly -trimpath -o "$RUNNER_TEMP/flclash-relay-arm64" .
+      - name: Build the stock v0.8.96 proxy core for the transport check
+        if: inputs.operation != 'rollback'
+        working-directory: flclash-0896-core
+        env:
+          CGO_ENABLED: '0'
+          GOTOOLCHAIN: local
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 0f7f05adff5e2c49775a112dcfe05a6aa36fda0c
+          git apply --unidiff-zero "$GITHUB_WORKSPACE/ops/flclash-diagnosis/flclash-0896-headless-listeners.patch"
+          go build -mod=readonly -tags with_gvisor -trimpath -o "$RUNNER_TEMP/flclash-0896-core" .
+      - name: Validate authenticated stock-core traffic and rejected credentials
+        if: inputs.operation != 'rollback'
+        run: |
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 -B ops/flclash-relay/test_stock_compat.py \
+            --relay "$RUNNER_TEMP/flclash-relay-amd64" --core "$RUNNER_TEMP/flclash-0896-core"
+      - name: Apply or withdraw the separate service through pinned Oracle operations
+        if: inputs.operation != 'verify'
+        env:
+          CI_KEY: ${{ secrets.ORACLE_CI_OPS_KEY }}
+          KNOWN_HOSTS: ${{ secrets.ORACLE_CI_KNOWN_HOSTS }}
+          RELEASE_OPERATION: ${{ inputs.operation }}
+        run: |
+          set -euo pipefail
+          [[ -n "$CI_KEY" && -n "$KNOWN_HOSTS" && "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -c 'import json; assert json.load(open("ops/oracle-project/request.json")) == {"operation":"deploy","request_id":"flclash-hysteria2-rollout"}'
+          credentials_dir=$(mktemp -d "$RUNNER_TEMP/flclash-oracle-XXXXXX")
+          trap 'rm -rf -- "$credentials_dir"' EXIT
+          umask 077
+          printf '%s\n' "$CI_KEY" > "$credentials_dir/key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$credentials_dir/known_hosts"
+          unset CI_KEY KNOWN_HOSTS
+          ssh_cmd=(ssh -T -i "$credentials_dir/key" -o BatchMode=yes -o IdentitiesOnly=yes
+            -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$credentials_dir/known_hosts"
+            -o ConnectTimeout=12 -o ServerAliveInterval=5 -o ServerAliveCountMax=4
+            -o HostKeyAlias=152.67.156.100)
+          source ops/network/select_ssh_endpoint.sh
+          select_proxy_ssh_endpoint oracle-project-ci "logs $GITHUB_SHA" "${ssh_cmd[@]}"
+          ssh_cmd+=("$PROXY_SSH_TARGET")
+          if [[ "$RELEASE_OPERATION" == rollback ]]; then
+            "${ssh_cmd[@]}" "rollback $GITHUB_SHA" </dev/null
+            exit
+          fi
+          "${ssh_cmd[@]}" "preflight $GITHUB_SHA" </dev/null | tee "$credentials_dir/preflight.log"
+          grep -Eq '^FLCLASH_RELAY_INSPECT=(AVAILABLE|ACTIVE)$' "$credentials_dir/preflight.log"
+          executable="$RUNNER_TEMP/flclash-relay-arm64"
+          python3 -c 'import hashlib,json,sys; from pathlib import Path; data=Path(sys.argv[1]).read_bytes(); print(json.dumps({"sha256":hashlib.sha256(data).hexdigest(),"size":len(data)}),flush=True); sys.stdout.buffer.write(data)' "$executable" |
+            "${ssh_cmd[@]}" "install-runtime $GITHUB_SHA" | tee "$credentials_dir/relay.log"
+          grep -Eq '^FLCLASH_RELAY_APPLY=(ACTIVE|ALREADY_ACTIVE)$' "$credentials_dir/relay.log"
+          if ! "${ssh_cmd[@]}" "deploy $GITHUB_SHA" </dev/null; then
+            if grep -q '^FLCLASH_RELAY_APPLY=ACTIVE$' "$credentials_dir/relay.log"; then
+              "${ssh_cmd[@]}" "rollback $GITHUB_SHA" </dev/null
+            fi
+            exit 1
+          fi
+      - name: Confirm the new option is visible on eligible production profiles
+        if: inputs.operation == 'deploy'
+        env:
+          ADMIN_LOCAL_ACCEPTANCE_USERNAME: ${{ secrets.ORACLE_ADMIN_LOCAL_USERNAME }}
+          ADMIN_LOCAL_ACCEPTANCE_PASSWORD: ${{ secrets.ORACLE_ADMIN_LOCAL_PASSWORD }}
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=ops/flclash-diagnosis python3 - <<'PY'
+          from issued_profile import Admin
+          profiles = Admin().api('/api/flclash')['profiles']
+          available = sum(row.get('hysteria2_available') is True for row in profiles)
+          print(f'PRODUCTION_HYSTERIA2_AVAILABLE_PROFILES={available}')
+          if not available:
+              raise SystemExit('NO_EXISTING_PROFILE_ELIGIBLE_FOR_HYSTERIA2')
+          PY

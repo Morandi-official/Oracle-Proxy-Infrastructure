@@ -107,6 +107,36 @@ class FlClashTests(TestCase):
   self.assertIn('(DST-PORT,8443)',alternate['rules'][0])
   self.assertEqual(alternate['rules'][-1],default['rules'][0])
   self.assertEqual(json.loads(self.download(url+'?udp=443&routing=direct').content),default)
+ def test_hysteria2_issues_an_independent_link_without_a_new_device(self):
+  self.create();row=FlClashProfile.objects.get();original=self.link(row.pk)
+  path=f'/api/flclash/{row.pk}'
+  options={'server':'152.67.156.100','port':8443,'sni':'oracle-flclash-relay.invalid','fingerprint':'a'*64}
+  signing_key=bytes(range(32))
+  self.assertEqual(self.post(path,{'action':'hysteria2-link'}).status_code,409)
+  with patch.object(flclash,'relay_settings',return_value=(options,signing_key)):
+   self.assertTrue(self.client.get('/api/flclash',secure=True).json()['profiles'][0]['hysteria2_available'])
+   relay_link=self.post(path,{'action':'hysteria2-link'}).json()['url']
+   self.assertNotIn(original.split('/')[-2],relay_link)
+   self.assertEqual(self.download(original+'?transport=hysteria2').status_code,404)
+   self.assertEqual(self.download(relay_link.split('?')[0]).status_code,404)
+   for agent in ('FlClash/v0.8.96 clash-verge Platform/windows', 'FlClash/v0.8.96 clash-verge Platform/android'):
+    response=Client().get(relay_link,secure=True,headers={'User-Agent':agent})
+    self.assertEqual(response.status_code,200)
+    self.assertIn('Proxy-Hysteria2.yaml',response['Content-Disposition'])
+    self.assertEqual(response['Subscription-Userinfo'],self.download(original)['Subscription-Userinfo'])
+    profile=json.loads(response.content);node,=profile['proxies']
+    self.assertEqual(node['type'],'hysteria2');self.assertEqual(node['port'],8443)
+    self.assertEqual(node['fingerprint'],options['fingerprint'])
+    self.assertEqual(node['password'],flclash.relay_password(row, signing_key))
+    self.assertNotIn('private-key',node)
+    self.assertEqual(any('PROCESS-NAME,com.follow.clash' in rule for rule in profile['rules']),agent.endswith('android'))
+   self.assertEqual(self.engine.device_count(self.user['id']),1)
+   self.engine.db.execute('INSERT INTO user_rates VALUES (?,?,?,?)',(self.user['id'],1,10000000,None))
+   self.assertEqual(self.download(relay_link).status_code,503)
+   self.assertEqual(self.download(original).status_code,200)
+   self.engine.db.execute('DELETE FROM user_rates')
+   self.assertEqual(self.post(path,{'action':'revoke'}).status_code,200)
+   self.assertEqual(self.download(relay_link).status_code,404)
  def test_two_native_devices_leave_only_one_configuration_without_pending_refusal(self):
   for key in (base64.b64encode(bytes([14])*32).decode(),base64.b64encode(bytes([15])*32).decode()):
    self.engine.dispatch({'operation':'peer.enroll','actor':'local:1','data':{'public_key':key,'user_id':self.user['id'],'name':'native','machine_name':'native','client_version':'0.3.0','confirm':True}})

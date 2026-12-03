@@ -1,10 +1,14 @@
-"""Administrator-issued, independently revocable WireGuard-only Mihomo profiles."""
+"""Administrator-issued, independently revocable FlClash profiles."""
 import base64
 import hashlib
+import hmac
 import ipaddress
 import json
+import re
 import secrets
+import stat
 import uuid
+from pathlib import Path
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
@@ -15,10 +19,12 @@ from django.utils import timezone
 from django.utils.cache import patch_vary_headers
 from django.views.decorators.http import require_GET, require_POST
 from . import client_api, control, endpoint_config
+from .flclash_hysteria2 import render_hysteria2
 from .models import Audit, ClientAccount, FlClashProfile
 from .transports import transport_address, ipv6_info
 
 ANDROID_0896_USER_AGENT = ('flclash/v0.8.96', 'clash-verge', 'platform/android')
+RELAY_DIR = Path('/etc/oracle-flclash')
 
 
 def cipher():
@@ -83,6 +89,49 @@ def active_state(row, actor):
 def material(row):
     try:return json.loads(cipher().decrypt(row.encrypted_material.encode()))
     except (InvalidToken,ValueError,UnicodeError):raise ValueError('PROFILE_KEY_UNAVAILABLE') from None
+
+
+def relay_settings():
+    """Read only the metadata published by the separate relay installer."""
+    try:
+        files = [RELAY_DIR / 'profile.json', RELAY_DIR / 'issuer.key']
+        for path, limit in zip(files, (1024, 32)):
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022 or info.st_size > limit:
+                return None
+        spec = json.loads(files[0].read_bytes())
+        key = files[1].read_bytes()
+        if (set(spec) != {'server', 'port', 'sni', 'fingerprint'} or len(key) != 32
+                or spec['server'] != transport_address() or spec['port'] != 8443
+                or spec['sni'] != 'oracle-flclash-relay.invalid'
+                or not re.fullmatch(r'[a-f0-9]{64}', spec['fingerprint'])):
+            return None
+        return spec, key
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def relay_allowed(peer, user):
+    return bool(peer and peer.get('present') and user
+                and user.get('ingress', {}).get('access', 'primary') in ('primary', 'both')
+                and not any(user.get('rate', {}).values()))
+
+
+def transport_secret(key, purpose, value):
+    digest = hmac.digest(key, purpose + b'\0' + value.encode('ascii'), 'sha256')
+    return base64.urlsafe_b64encode(digest).decode('ascii').rstrip('=')
+
+
+def relay_link_token(row, key):
+    return transport_secret(key, b'flclash-hysteria2-link/v1', str(row.pk) + ':' + row.token_hash)
+
+
+def relay_password(row, key):
+    public = base64.b64decode(row.public_key, validate=True)
+    if len(public) != 32:
+        raise ValueError('PROFILE_KEY_UNAVAILABLE')
+    identity = base64.urlsafe_b64encode(public).decode('ascii').rstrip('=')
+    return identity + '.' + transport_secret(key, b'flclash-hysteria2/v1', identity)
 
 
 def configuration(row,state,peer,private_key,*,android_0896=False,cn_direct=False,alternate_udp=False):
@@ -167,12 +216,14 @@ def profiles(request):
     try:
         state=control.call('state','system:health',{});observe_usage(state)
         rows=[]
+        relay_ready = relay_settings() is not None
         for row in FlClashProfile.objects.select_related('account').order_by('-created_at')[:2048]:
             item=summary(row)
             peer=next((p for p in state['peers'] if p['public_key']==row.public_key and p['user_id']==str(row.account_id)),None)
             user=next((u for u in state['users'] if u['id']==str(row.account_id)),None)
             if item['status']=='active' and (not peer or peer.get('revoked')):item['status']='revoked'
             elif item['status']=='active' and (not user or user['status']!='active' or state.get('error') or state['budget']['guard_blocked'] or not 0<=timezone.now().timestamp()-state.get('observed_at',0)<=20):item['status']='blocked'
+            item['hysteria2_available'] = relay_ready and item['status'] == 'active' and relay_allowed(peer, user)
             rows.append(item)
         return JsonResponse({'profiles':rows})
     except (OSError,TimeoutError,ValueError,DatabaseError):return JsonResponse({'error':'CONTROL_SERVICE_UNAVAILABLE'},status=503)
@@ -238,10 +289,19 @@ def action(request,profile_id):
                 row.delete()
                 Audit.objects.create(actor=audit_actor(request),action='flclash.revoked',resource=client_api.fingerprint(row.public_key))
                 return JsonResponse({'deleted':True})
-            if value['action']!='link':raise ValueError('INVALID_ACTION')
-            active_state(row,audit_actor(request));secret=material(row)
-            link=request.build_absolute_uri(f'/api/flclash/import/{row.pk}/{secret["token"]}/profile.yaml')
-            return JsonResponse({'url':link})
+            if value['action'] not in ('link', 'hysteria2-link'):raise ValueError('INVALID_ACTION')
+            _, peer, user = active_state(row, audit_actor(request))
+            if value['action'] == 'hysteria2-link':
+                relay = relay_settings()
+                if relay is None or not relay_allowed(peer, user):
+                    return JsonResponse({'error':'HYSTERIA2_UNAVAILABLE'}, status=409)
+                token, query = relay_link_token(row, relay[1]), '?transport=hysteria2'
+            else:
+                token, query = material(row)['token'], ''
+            link=request.build_absolute_uri(f'/api/flclash/import/{row.pk}/{token}/profile.yaml{query}')
+            response = JsonResponse({'url':link})
+            response['Referrer-Policy'] = 'no-referrer'
+            return response
     except FlClashProfile.DoesNotExist:return JsonResponse({'error':'PROFILE_NOT_FOUND'},status=404)
     except (ValueError,TypeError,KeyError):return JsonResponse({'error':'PROFILE_UNAVAILABLE'},status=400)
     except (OSError,TimeoutError,DatabaseError):return JsonResponse({'error':'CONTROL_SERVICE_UNAVAILABLE'},status=503)
@@ -253,7 +313,14 @@ def download(request,profile_id,token):
     # paths, tokens and config contents must never enter Audit or stdout.
     if len(token)!=43:return HttpResponse(status=404)
     row=FlClashProfile.objects.select_related('account').filter(pk=profile_id,phase='active').first()
-    if not row or not secrets.compare_digest(row.token_hash,hashlib.sha256(token.encode()).hexdigest()):return HttpResponse(status=404)
+    if not row:return HttpResponse(status=404)
+    hysteria2 = request.GET.get('transport') == 'hysteria2'
+    relay = relay_settings() if hysteria2 else None
+    if hysteria2:
+        if not relay or not secrets.compare_digest(relay_link_token(row, relay[1]).encode(), token.encode()):
+            return HttpResponse(status=404)
+    elif not secrets.compare_digest(row.token_hash,hashlib.sha256(token.encode()).hexdigest()):
+        return HttpResponse(status=404)
     try:
         state,peer,user=active_state(row,'system:client-api')
         user_agent = tuple(request.headers.get('User-Agent', '').casefold().split())
@@ -262,13 +329,23 @@ def download(request,profile_id,token):
             or request.GET.get('compat') == 'android-0.8.96'
         )
         data=configuration(
-            row,state,peer,material(row)['private_key'],android_0896=android_0896,
+            row,state,peer,None if hysteria2 else material(row)['private_key'],android_0896=android_0896,
             cn_direct=request.GET.get('routing') == 'cn-direct',
-            alternate_udp=request.GET.get('udp') == '8443',
+            alternate_udp=not hysteria2 and request.GET.get('udp') == '8443',
         )
+        if hysteria2:
+            if not relay_allowed(peer, user):
+                return HttpResponse(status=503)
+            data = render_hysteria2(data, **relay[0], password=relay_password(row, relay[1]),
+                                    android_0896=android_0896)
+            # The relay denies connections back into its host. Let FlClash
+            # refresh this subscription using the same verified HTTPS origin.
+            data['hosts'][settings.ADMIN_HOST] = relay[0]['server']
+            data['rules'].insert(-1, f'DOMAIN,{settings.ADMIN_HOST},DIRECT')
         result=HttpResponse(json.dumps(data,ensure_ascii=False,indent=2)+'\n',content_type='application/yaml; charset=utf-8')
         patch_vary_headers(result, ['User-Agent'])
-        result['Content-Disposition']='attachment; filename="Proxy-UDP.yaml"'
+        result['Content-Disposition'] = ('attachment; filename="Proxy-Hysteria2.yaml"' if hysteria2
+                                         else 'attachment; filename="Proxy-UDP.yaml"')
         usage=user['usage']
         result['Subscription-Userinfo']=(f"upload={usage['rx']}; download={usage['tx']}; "
                                          f"total={user['quota'] or 0}; expire={user['expires'] or 0}")

@@ -1,0 +1,34 @@
+[Unit]
+Description=Oracle FlClash account policy and accounting broker
+After=oracle-proxy-control.service wg-quick@wg0.service
+
+[Service]
+Type=simple
+User=root
+Group=oracle-flclash-relay
+ExecStart=/usr/bin/python3 -I -B /opt/oracle-flclash-relay/current/policy.py
+RuntimeDirectory=oracle-flclash-policy
+RuntimeDirectoryMode=0750
+ReadWritePaths=/var/lib/oracle-proxy-control
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+PrivateDevices=yes
+PrivateTmp=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=5s
+MemoryMax=96M
+TasksMax=24
+
+[Install]
+WantedBy=multi-user.target

@@ -25,12 +25,15 @@ ADDRESS = ipaddress.IPv4Address('5.180.211.133')
 TEST_IP = '10.254.254.254'
 
 
-def wave(address, route, *, upload, amount_mib):
+def wave(address, route, *, upload, amount_mib, repeats=1):
+    def stream():
+        return [transfer(address, route, upload=upload, limit_rate='3M', amount_mib=amount_mib)
+                for _ in range(repeats)]
+
     started = time.monotonic()
     with ThreadPoolExecutor(STREAMS) as executor:
-        pending = [executor.submit(transfer, address, route, upload=upload, limit_rate='3M', amount_mib=amount_mib)
-                   for _ in range(STREAMS)]
-        rows = [test.result() for test in pending]
+        pending = [executor.submit(stream) for _ in range(STREAMS)]
+        rows = [request for test in pending for request in test.result()]
     seconds = time.monotonic() - started
     complete = all(row['status'] == 'complete' for row in rows)
     size = sum(row['bytes'] for row in rows)
@@ -106,23 +109,29 @@ def measure_direct_hysteria(binary, command):
     direct = verify_exit(ADDRESS, DIRECT)
     if str(direct) == expected:
         raise RuntimeError('OFFPOOL_CLIENT_DIRECT_ROUTE_NOT_INDEPENDENT')
-    amount_mib = 16
-    print('OFFPOOL_CLOUVIDER_DIRECT=' + json.dumps(sample(ADDRESS, DIRECT, amount_mib=amount_mib)), flush=True)
+    def sustained(route):
+        return {'download': wave(ADDRESS, route, upload=False, amount_mib=16),
+                # The fixed origin rejects 16 MiB requests with HTTP 413.
+                'upload': wave(ADDRESS, route, upload=True, amount_mib=4, repeats=4)}
+
+    print('OFFPOOL_CLOUVIDER_DIRECT=' + json.dumps(sustained(DIRECT)), flush=True)
     password = secrets.token_urlsafe(32)
     with relay(command, {'direct_source': str(direct), 'password': password}, port=8443) as (receipt, _):
         if receipt['gateway'] != expected:
             raise RuntimeError('OFFPOOL_RELAY_IDENTITY_UNVERIFIED')
-        node = {'name': 'Benchmark', 'type': 'hysteria2', 'server': expected, 'port': 8443,
+        node = {'type': 'hysteria2', 'server': expected, 'port': 8443,
                 'password': password, 'sni': 'oracle-flclash-relay.invalid', 'fingerprint': receipt['fingerprint'],
-                'skip-cert-verify': False}
+                'skip-cert-verify': False, 'up': '42 Mbps', 'down': '35 Mbps'}
+        nodes = [dict(node, name=name) for name in ('Benchmark A', 'Benchmark B')]
         baseline = {'mixed-port': 7890, 'allow-lan': False, 'bind-address': '127.0.0.1', 'ipv6': False,
                     'mode': 'rule', 'tun': {'enable': False}, 'experimental': {'quic-go-disable-gso': True},
-                    'proxies': [node], 'rules': ['MATCH,Benchmark']}
-        node.update(up='72 Mbps', down='62 Mbps')
+                    'proxies': nodes, 'proxy-groups': [{'name': 'Benchmark', 'type': 'load-balance',
+                        'strategy': 'round-robin', 'proxies': [item['name'] for item in nodes]}],
+                    'rules': ['MATCH,Benchmark']}
         with running_core(binary, baseline):
             verify_exit(ADDRESS, PROXY, expected)
-            result = sample(ADDRESS, PROXY, amount_mib=amount_mib)
-        arm = 'direct_hysteria_paced_sustained'
+            result = sustained(PROXY)
+        arm = 'direct_hysteria_two_paced_sessions'
         print('OFFPOOL_CLOUVIDER_SAMPLE=' + json.dumps({'arm': arm, **result}), flush=True)
 
 

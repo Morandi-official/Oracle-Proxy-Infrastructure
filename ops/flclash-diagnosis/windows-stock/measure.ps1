@@ -174,6 +174,55 @@ function Write-StockUiDiagnostic($app) {
     if ([FlClashLabInput]::Capture($window, $imagePath)) { Write-Output 'FLCLASH_STOCK_WINDOW_CAPTURE=PASS' }
 }
 
+function Write-TransferDiagnostic([string]$route, [string]$direction, [int]$curlExit, $result) {
+    $diagnostic = [ordered]@{
+        route = $route; direction = $direction; curl_exit = $curlExit; http = $result.http_code
+        uploaded = $result.size_upload; downloaded = $result.size_download
+        connect_s = $result.time_connect; first_byte_s = $result.time_starttransfer; total_s = $result.time_total
+    }
+    try {
+        $peerStatus = Get-LocalJson $fixture.status_url
+        $diagnostic.rx_bytes = $peerStatus.rx_bytes
+        $diagnostic.tx_bytes = $peerStatus.tx_bytes
+        $diagnostic.upload_requests = $peerStatus.upload_requests
+        $diagnostic.upload_declared_bytes = $peerStatus.upload_declared_bytes
+        $diagnostic.upload_stream_bytes = $peerStatus.upload_stream_bytes
+        $diagnostic.upload_acks = $peerStatus.upload_acks
+    } catch { $diagnostic.origin_status = 'unavailable' }
+    Write-Output ('FLCLASH_STOCK_WINDOWS_TRANSFER_DIAGNOSTIC=' + (ConvertTo-Json -InputObject $diagnostic -Compress))
+}
+
+function Upload-Options {
+    @('--max-filesize','512','--http1.1','--request','POST','--upload-file',$uploadFile,
+        '--header','Content-Type:application/octet-stream','--header','Expect:100-continue',
+        '--expect100-timeout','2',$fixture.upload_url)
+}
+
+function Test-UploadReceipt($result, [string]$body) {
+    if ($result.http_code -ne 200 -or $result.size_upload -ne $fixture.upload_bytes -or
+        !(Test-Path -LiteralPath $body -PathType Leaf)) { return $false }
+    $receipt = Get-Content -Raw -LiteralPath $body | ConvertFrom-Json
+    return $receipt.bytes -eq $fixture.upload_bytes -and $receipt.sha256 -eq $uploadDigest -and
+        $receipt.source -eq '198.18.0.1'
+}
+
+function Measure-StockProxyUpload {
+    $listener = @(Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort 7890 -State Listen -ErrorAction SilentlyContinue |
+        Where-Object OwningProcess -eq $launchedCore[0].ProcessId)
+    if ($listener.Count -ne 1) { Write-Output 'FLCLASH_STOCK_WINDOWS_PROXY_CONTROL=missing_owned_listener'; return }
+    $body = Join-Path $scratch 'proxy-upload.body'
+    $options = @('--disable','--ipv4','--proxy','http://127.0.0.1:7890','--noproxy','localhost',
+        '--proxytunnel','--silent','--fail','--proto','=http','--connect-timeout','4','--max-time','15',
+        '--write-out','%{json}','--output',$body) + (Upload-Options)
+    $raw = & curl.exe @options
+    $curlExit = $LASTEXITCODE
+    $result = if ($raw) { ($raw -join "`n") | ConvertFrom-Json }
+    Write-TransferDiagnostic 'loopback_proxy' 'up' $curlExit $result
+    $verified = $curlExit -eq 0 -and $result.remote_ip -eq '127.0.0.1' -and $result.remote_port -eq 7890 -and
+        $result.http_connect -eq 200 -and (Test-UploadReceipt $result $body)
+    Write-Output "FLCLASH_STOCK_WINDOWS_PROXY_UPLOAD_ACK=$verified"
+}
+
 function Measure-Transfer([string]$direction, [int]$round) {
     $selected = Target-Route
     if ($selected.InterfaceAlias -ne $tunName) { throw 'WIN_TUN_ROUTE_CHANGED' }
@@ -184,11 +233,19 @@ function Measure-Transfer([string]$direction, [int]$round) {
     if ($direction -eq 'down') {
         $curlOptions += @('--max-filesize',"$($fixture.download_bytes)",$fixture.download_url)
     } else {
-        $curlOptions += @('--max-filesize','512','--header','Expect:','--data-binary',"@$uploadFile",$fixture.upload_url)
+        $curlOptions += Upload-Options
     }
     $report = & curl.exe @curlOptions
-    if ($LASTEXITCODE -ne 0) { throw "STOCK_WIN_TUN_TRANSFER_FAILED_$direction" }
-    $result = ($report -join "`n") | ConvertFrom-Json
+    $curlExit = $LASTEXITCODE
+    $result = if ($report) { ($report -join "`n") | ConvertFrom-Json }
+    if ($curlExit -ne 0 -or !$result) {
+        Write-TransferDiagnostic 'wintun' $direction $curlExit $result
+        if ($direction -eq 'up') {
+            try { Measure-StockProxyUpload }
+            catch { Write-Output 'FLCLASH_STOCK_WINDOWS_PROXY_CONTROL=unavailable' }
+        }
+        throw "STOCK_WIN_TUN_TRANSFER_FAILED_$direction"
+    }
     $tunAddresses = @(Get-NetIPAddress -InterfaceIndex $selected.InterfaceIndex -AddressFamily IPv4 |
         Select-Object -ExpandProperty IPAddress)
     if ($result.http_code -ne 200 -or $result.remote_ip -ne $target -or $result.remote_port -ne 18090 -or
@@ -203,9 +260,7 @@ function Measure-Transfer([string]$direction, [int]$round) {
         }
     } else {
         $count = $fixture.upload_bytes
-        $receipt = Get-Content -Raw -LiteralPath $body | ConvertFrom-Json
-        if ($result.size_upload -ne $count -or $receipt.bytes -ne $count -or
-            $receipt.sha256 -ne $uploadDigest -or $receipt.source -ne '198.18.0.1') {
+        if (!(Test-UploadReceipt $result $body)) {
             throw 'FIXED_ORIGIN_UPLOAD_ACK_MISMATCH'
         }
     }
@@ -350,7 +405,9 @@ try {
     $launchedCore = @(Get-CimInstance Win32_Process -Filter "Name='FlClashCore.exe'" |
         Where-Object { $_.ExecutablePath -ieq $core -and $_.ParentProcessId -eq $service.ProcessId })
     if ($launchedCore.Count -ne 1) { throw 'STOCK_FLCLASH_HELPER_CORE_NOT_ATTESTED' }
+    $tunMtu = (Get-NetIPInterface -InterfaceAlias $tunName -AddressFamily IPv4).NlMtu
     Write-Output 'FLCLASH_STOCK_WINDOWS_TUN_ROUTE=PASS'
+    Write-Output "FLCLASH_STOCK_WINDOWS_TUN_IPV4_MTU=$tunMtu"
 
     $stage = 'TRANSFERS'
     $uploadFile = Join-Path $scratch 'upload.bin'
@@ -368,6 +425,8 @@ try {
         $final.rx_bytes -le ($initial.rx_bytes + 2 * $fixture.upload_bytes) -or
         $final.tx_bytes -le ($initial.tx_bytes + 2 * $fixture.download_bytes) -or
         $final.upload_requests -ne 3 -or $final.download_requests -ne 3 -or
+        $final.upload_acks -ne 3 -or $final.upload_declared_bytes -ne $fixture.upload_bytes -or
+        $final.upload_stream_bytes -ne 3 * $fixture.upload_bytes -or
         $final.upload_bytes -ne 3 * $fixture.upload_bytes -or $final.download_bytes -ne 3 * $fixture.download_bytes) {
         throw 'DISPOSABLE_WIREGUARD_PEER_COUNTERS_MISSING'
     }

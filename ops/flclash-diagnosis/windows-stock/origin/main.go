@@ -226,6 +226,8 @@ func run(profilePath, readyPath string) error {
 		values := map[string]any{
 			"download_requests": bench.downloadRequests.Load(), "download_bytes": bench.downloaded.Load(),
 			"upload_requests": bench.uploadRequests.Load(), "upload_bytes": bench.uploaded.Load(),
+			"upload_declared_bytes": bench.uploadDeclared.Load(), "upload_stream_bytes": bench.uploadStream.Load(),
+			"upload_acks":       bench.uploadAcks.Load(),
 			"subscription_hits": subscriptionHits.Load(), "subscription_user_agent": userAgent,
 			"subscription_bytes": subscriptionBytes.Load(),
 		}
@@ -304,6 +306,16 @@ type benchmark struct {
 	uploadRequests   atomic.Uint64
 	downloaded       atomic.Uint64
 	uploaded         atomic.Uint64
+	uploadDeclared   atomic.Int64
+	uploadStream     byteCounter
+	uploadAcks       atomic.Uint64
+}
+
+type byteCounter struct{ atomic.Uint64 }
+
+func (c *byteCounter) Write(data []byte) (int, error) {
+	c.Add(uint64(len(data)))
+	return len(data), nil
 }
 
 func (b *benchmark) download(w http.ResponseWriter, r *http.Request) {
@@ -323,21 +335,24 @@ func (b *benchmark) upload(w http.ResponseWriter, r *http.Request) {
 	if !verifyClient(w, r, &b.uploadRequests) {
 		return
 	}
+	b.uploadDeclared.Store(r.ContentLength)
 	if r.ContentLength != uploadSize {
 		http.Error(w, "exact upload size required", http.StatusBadRequest)
 		return
 	}
 	hash := sha256.New()
-	n, err := io.Copy(hash, http.MaxBytesReader(w, r.Body, uploadSize))
+	n, err := io.Copy(io.MultiWriter(hash, &b.uploadStream), http.MaxBytesReader(w, r.Body, uploadSize))
 	if err != nil || n != uploadSize {
 		http.Error(w, "incomplete upload", http.StatusBadRequest)
 		return
 	}
 	b.uploaded.Add(uint64(n))
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	if err := json.NewEncoder(w).Encode(map[string]any{
 		"bytes": n, "sha256": hex.EncodeToString(hash.Sum(nil)), "source": clientIP,
-	})
+	}); err == nil {
+		b.uploadAcks.Add(1)
+	}
 }
 
 func verifyClient(w http.ResponseWriter, r *http.Request, requests *atomic.Uint64) bool {

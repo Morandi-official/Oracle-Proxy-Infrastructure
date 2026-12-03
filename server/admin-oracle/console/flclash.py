@@ -89,7 +89,7 @@ def configuration(row,state,peer,private_key,*,android_0896=False,cn_direct=Fals
     v4=next(str(ipaddress.ip_interface(a).ip) for a in peer['allowed_ips'] if ipaddress.ip_interface(a).version==4)
     v6info=ipv6_info()
     v6=next((str(ipaddress.ip_interface(a).ip) for a in peer['allowed_ips'] if ipaddress.ip_interface(a).version==6 and v6info and ipaddress.ip_interface(a).ip in ipaddress.ip_network(v6info['prefix'])),None)
-    tunnel_dns = ['https://1.1.1.1/dns-query', 'https://8.8.8.8/dns-query']
+    tunnel_dns = ['https://1.1.1.1/dns-query', 'https://dns.google/dns-query']
     # Dial the kernel's real UDP listener. 443 and 8443 only reach it through the
     # native-udp iptables REDIRECT rules, which some client networks drop; the
     # listen port is the one path that does not depend on that translation.
@@ -152,6 +152,9 @@ def configuration(row,state,peer,private_key,*,android_0896=False,cn_direct=Fals
     return {'mixed-port':7890,'allow-lan':False,'bind-address':'127.0.0.1',
             'tun':{'enable':True,'stack':'mixed','auto-route':True,'strict-route':True,'auto-detect-interface':True,'dns-hijack':['any:53','tcp://any:53']},
             'mode':'rule','log-level':'warning','ipv6':bool(v6),
+            # Bootstrap the named DoH endpoint without system DNS; TLS still
+            # verifies dns.google against its certificate.
+            'hosts':{'dns.google':['8.8.8.8','8.8.4.4']},
             'dns':dns,
             'proxies':nodes,'proxy-groups':[group] if group else [], 'rules':rules}
 

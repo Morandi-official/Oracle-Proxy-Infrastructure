@@ -55,10 +55,10 @@ def main(binary):
  config=env['configuration'](None,listener_state,peer,client_private)
  assert len(config['proxies'])==1 and config['rules']==['MATCH,Proxy UDP'] and not config['proxy-groups']
  assert config['proxies'][0]['port']==LISTEN_PORT
- assert config['proxies'][0]['dns']==['https://1.1.1.1/dns-query','https://8.8.8.8/dns-query']
+ assert config['proxies'][0]['dns']==['https://1.1.1.1/dns-query','https://dns.google/dns-query']
  assert config['dns']['nameserver']==config['proxies'][0]['dns']
  split_config=env['configuration'](None,listener_state,peer,client_private,cn_direct=True)
- request_count=[0];dns_sources=[];direct_queries=[]
+ request_count=[0];tunneled_queries=[];direct_queries=[]
  def dns_answer(body,ipv4,ipv6=None):
   if not 12<=len(body)<=4096:return None
   end=12;labels=[]
@@ -88,10 +88,9 @@ def main(binary):
    if not 12<=length<=4096:self.send_error(400);return
    self.answer(self.rfile.read(length))
   def answer(self,body):
-   dns_sources.append(self.client_address[0])
    answer=dns_answer(body,'10.77.0.1','fd42:6f70:78:77::1')
    if not answer:self.send_error(400);return
-   reply,_=answer
+   reply,name=answer;tunneled_queries.append((name,self.client_address[0]))
    self.send_response(200);self.send_header('Content-Type','application/dns-message');self.send_header('Content-Length',str(len(reply)));self.end_headers();self.wfile.write(reply)
   def log_message(self,*args):pass
  class DirectDNSHandler(socketserver.BaseRequestHandler):
@@ -118,7 +117,7 @@ def main(binary):
   # Private CA exists only in this disposable namespace. Keep TLS checking on;
   # trust it in the test child using Go's standard certificate-file mechanism.
   cert=folder/'resolver.crt';tlskey=folder/'resolver.key'
-  run('openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1','-keyout',str(tlskey),'-out',str(cert),'-subj','/CN=WireGuard DoH fixture','-addext','subjectAltName=IP:10.77.0.1')
+  run('openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1','-keyout',str(tlskey),'-out',str(cert),'-subj','/CN=WireGuard DoH fixture','-addext','subjectAltName=DNS:wg-resolver.invalid')
   tlskey.chmod(0o600)
   resolver=http.server.ThreadingHTTPServer(('10.77.0.1',18443),DoHHandler)
   tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);tls.load_cert_chain(cert,tlskey)
@@ -134,10 +133,12 @@ def main(binary):
   config=split_config
   config['tun']['enable']=False
   # The first in-tunnel resolver is unreachable; only the second can answer.
-  test_dns=['https://10.77.0.1:18442/dns-query','https://10.77.0.1:18443/dns-query']
+  config['hosts']['wg-resolver.invalid']='10.77.0.1'
+  test_dns=['https://10.77.0.1:18442/dns-query','https://wg-resolver.invalid:18443/dns-query']
   config['proxies'][0]['dns']=test_dns
   config['dns']['nameserver']=test_dns
   config['dns']['proxy-server-nameserver']=test_dns
+  config['dns']['listen']='127.0.0.1:18553'
   policy=config['dns']['nameserver-policy']
   for domain in policy:
    policy[domain]=[f'udp://127.0.0.1:{direct_dns.server_address[1]}#DIRECT']
@@ -162,7 +163,17 @@ def main(binary):
    assert direct_queries and all(row==(b'www.baidu.com','127.0.0.1') for row in direct_queries)
    observed_direct=len(direct_queries)
    expect_tunnel(response,'http://doh-wireguard-test.invalid:18080/test',lambda:process.poll() is None)
-   assert dns_sources and all(ipaddress.ip_address(a)==ipaddress.ip_address('10.77.0.2') for a in dns_sources)
+   # Query TXT to bypass fake-IP synthesis and exercise the DNS listener's
+   # own in-tunnel resolver, separately from the WireGuard outbound resolver.
+   top_level_name=b'top-level.invalid'
+   question=b''.join(bytes([len(label)])+label for label in top_level_name.split(b'.'))+b'\0'
+   query=struct.pack('!HHHHHH',4409,0x0100,1,0,0,0)+question+struct.pack('!HH',16,1)
+   with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as client:
+    client.settimeout(6);client.sendto(query,('127.0.0.1',18553));reply=client.recv(4096)
+   assert len(reply)>=12 and reply[:2]==query[:2] and reply[3]&15==0
+   assert (b'doh-wireguard-test.invalid','10.77.0.2') in tunneled_queries
+   assert (top_level_name,'10.77.0.2') in tunneled_queries
+   assert all(source=='10.77.0.2' for _,source in tunneled_queries)
    assert len(direct_queries)==observed_direct
    print('MIHOMO_OPT_IN_DOMAIN_SPLIT_AND_TUNNELED_DOH_FALLBACK=PASS',flush=True)
    rows=run('wg','show','wg0','transfer').splitlines();assert any(int(r.split()[1])>0 and int(r.split()[2])>0 for r in rows)
@@ -172,10 +183,10 @@ def main(binary):
    try:answer=fetch('http://10.77.0.1:18080/after-revoke',timeout=4)
    except (OSError,TimeoutError,http.client.HTTPException):answer=b''
    assert answer!=b'SYNTHETIC_WG_ONLY_RESPONSE' and request_count[0]==before
-   before_dns=len(dns_sources)
+   before_dns=len(tunneled_queries)
    try:fetch('http://after-revoke-doh.invalid:18080/test',timeout=4)
    except (OSError,TimeoutError,http.client.HTTPException):pass
-   assert len(dns_sources)==before_dns
+   assert len(tunneled_queries)==before_dns
    print('MIHOMO_UDP_FAILURE_HAS_NO_DIRECT_OR_TLS_FALLBACK=PASS',flush=True)
   finally:
    process.terminate()

@@ -171,12 +171,17 @@ def measure(admin, account_id, expected_exit, listen_port):
                 print("FLCLASH_THROUGHPUT_SAMPLE=" + json.dumps(
                     {"round": round_index + 1, "arm": label, **results}, sort_keys=True
                 ), flush=True)
+    validated = set()
     for label, samples in rows.items():
         summary = {}
         for direction in ("down", "up"):
             values = [row[direction]["data_mbps"] for row in samples if row[direction]["data_mbps"] is not None]
             summary[direction] = {"valid": len(values), "median": statistics.median(values) if values else None}
         print("FLCLASH_THROUGHPUT_SUMMARY=" + json.dumps({"arm": label, **summary}, sort_keys=True), flush=True)
+        if all(direction["valid"] >= 2 for direction in summary.values()):
+            validated.add(label)
+    if not {"direct", "51820_current"} <= validated:
+        raise RuntimeError("BENCHMARK_REFERENCE_SAMPLES_INCOMPLETE")
 
 
 if __name__ == "__main__":

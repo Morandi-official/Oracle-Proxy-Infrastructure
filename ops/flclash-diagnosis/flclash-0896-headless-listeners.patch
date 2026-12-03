@@ -1,0 +1,6 @@
+diff --git a/hub/executor/executor.go b/hub/executor/executor.go
+--- a/hub/executor/executor.go
++++ b/hub/executor/executor.go
+@@ -107 +107 @@ func ApplyConfig(cfg *config.Config, force bool) {
+-	//updateListeners(cfg.General, cfg.Listeners, force)
++	updateListeners(cfg.General, cfg.Listeners, force)

@@ -2,7 +2,10 @@ name: Measure FlClash bulk throughput on one fixed origin
 on:
   push:
     branches: [main]
-    paths: [.github/workflows/flclash-throughput-check.yml, ops/flclash-diagnosis/throughput.py]
+    paths:
+      - .github/workflows/flclash-throughput-check.yml
+      - ops/flclash-diagnosis/throughput.py
+      - ops/flclash-diagnosis/flclash-0896-headless-listeners.patch
 permissions:
   contents: read
 concurrency:
@@ -25,9 +28,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.26.0'
+          go-version: '1.26.4'
           cache: false
-      - name: Build the WireGuard core shipped with FlClash v0.8.96
+      - name: Build the FlClash v0.8.96 core with local CLI listeners
         working-directory: flclash-0896-core
         env:
           CGO_ENABLED: '0'
@@ -35,6 +38,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = 0f7f05adff5e2c49775a112dcfe05a6aa36fda0c
+          # FlClash normally starts listeners from its Flutter bridge.
+          git apply --unidiff-zero "$GITHUB_WORKSPACE/ops/flclash-diagnosis/flclash-0896-headless-listeners.patch"
           go build -mod=readonly -tags with_gvisor -trimpath -o "$RUNNER_TEMP/flclash-0896-core" .
       - name: Compare direct service and serial issued profile variants
         env:

@@ -12,8 +12,10 @@ public static class FlClashLabInput
         internal IAccessible Accessible;
         internal int ChildId;
         public string Name;
+        public string Value;
         public int Role;
         public bool HasAction;
+        public bool Focused;
         public Rectangle Bounds;
     }
 
@@ -42,6 +44,8 @@ public static class FlClashLabInput
     [DllImport("user32.dll")] private static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr window);
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool PostMessage(IntPtr window, uint message, UIntPtr wparam, IntPtr lparam);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr childAfter, string className, string title);
 
@@ -80,6 +84,12 @@ public static class FlClashLabInput
                     node.Bounds = new Rectangle(x, y, width, height);
                     node.Name = accessible.get_accName(childId) ?? "";
                     node.Role = Convert.ToInt32(accessible.get_accRole(childId));
+                    node.Focused = (state & 4) != 0;
+                    if (node.Role == 42) // ROLE_SYSTEM_TEXT
+                    {
+                        try { node.Value = accessible.get_accValue(childId); }
+                        catch (COMException) { }
+                    }
                     try { node.HasAction = !string.IsNullOrEmpty(accessible.get_accDefaultAction(childId)); }
                     catch (COMException) { }
                     if (width > 0 && height > 0) controls.Add(node);
@@ -129,7 +139,19 @@ public static class FlClashLabInput
     }
 
     public static void ToggleRunning() { Press(new byte[] { 0x11, 0x10, 0x78 }); }
-    public static void Paste() { Press(new byte[] { 0x11, 0x56 }); }
+
+    public static void TypeText(IntPtr window, string text)
+    {
+        IntPtr view = FindWindowEx(window, IntPtr.Zero, "FLUTTERVIEW", null);
+        if (view == IntPtr.Zero || !OwnsForeground(window))
+            throw new InvalidOperationException("STOCK_FLCLASH_TEXT_WINDOW_NOT_FOREGROUND");
+        foreach (char character in text)
+        {
+            // Flutter's Windows keyboard manager dispatches standalone WM_CHAR as text input.
+            if (!PostMessage(view, 0x0102, new UIntPtr(character), new IntPtr(1)))
+                throw new InvalidOperationException("STOCK_FLCLASH_TEXT_INPUT_FAILED");
+        }
+    }
 
     private static void Press(byte[] keys)
     {

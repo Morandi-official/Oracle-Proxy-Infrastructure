@@ -45,8 +45,10 @@ def verify_exit(address, route, expected=None):
     return observed
 
 
-def transfer(address, route, *, upload, limit_rate="8M"):
+def transfer(address, route, *, upload, limit_rate="8M", amount_mib=None):
     expected = UPLOAD if upload else DOWNLOAD
+    if amount_mib is not None:
+        expected = amount_mib * 1024 * 1024
     tail = [
         "--limit-rate", limit_rate, "--max-time", "20", "--write-out", "%{json}", "--output", os.devnull,
     ]
@@ -56,7 +58,7 @@ def transfer(address, route, *, upload, limit_rate="8M"):
             "--data-binary", "@-", ORIGIN + "empty.php",
         ]
     else:
-        tail += ["--max-filesize", str(DOWNLOAD), ORIGIN + f"garbage.php?ckSize={DOWNLOAD_MIB}"]
+        tail += ["--max-filesize", str(expected), ORIGIN + f"garbage.php?ckSize={expected // (1024 * 1024)}"]
     result = subprocess.run(
         [*curl_args(address, route), *tail], input=bytes(expected) if upload else None,
         capture_output=True, timeout=23,

@@ -11,12 +11,13 @@ if (!$identity.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
     throw 'HOSTED_WINDOWS_ADMIN_REQUIRED'
 }
 
-Add-Type -AssemblyName Accessibility,System.Drawing,System.Windows.Forms
+Add-Type -AssemblyName Accessibility,System.Drawing
 Add-Type -Path (Join-Path $PSScriptRoot 'StockUi.cs') -ReferencedAssemblies 'Accessibility.dll','System.Drawing.dll'
 
 $serviceName = 'FlClashHelperService'
 $tunName = 'FlClashStockLab'
 $target = '198.18.0.2'
+$stockUserAgent = 'FlClash/v0.8.96 clash-verge Platform/windows'
 $protocols = @('clash', 'clashmeta', 'flclash') | ForEach-Object { "HKCU:\Software\Classes\$_" }
 if ((Get-Service $serviceName -ErrorAction SilentlyContinue) -or
     (Get-Process 'FlClash','FlClashCore','FlClashHelperService' -ErrorAction SilentlyContinue) -or
@@ -72,6 +73,15 @@ function Find-StockControl($controls, [string]$label, [int]$role = 0) {
     } | Sort-Object @{Expression = 'HasAction'; Descending = $true} | Select-Object -First 1
 }
 
+function Find-StockUrlField($controls) {
+    if (Find-StockControl $controls 'Submit') {
+        $namedField = Find-StockControl $controls 'URL' 42
+        if ($namedField) { return $namedField }
+        $textFields = @($controls | Where-Object Role -eq 42)
+        if ($textFields.Count -eq 1) { return $textFields[0] }
+    }
+}
+
 function Invoke-StockImport($app, [string]$url) {
     $onboarding = @{ Disclaimer = $false; DataNotice = $false }
     $profiles = Wait-For 'STOCK_FLCLASH_PROFILES_UNAVAILABLE' 45 {
@@ -104,29 +114,47 @@ function Invoke-StockImport($app, [string]$url) {
     }
     [FlClashLabInput]::Invoke($app.MainWindowHandle, $urlItem)
     $field = Wait-For 'STOCK_FLCLASH_URL_FIELD_UNAVAILABLE' 15 {
-        $controls = @(Get-StockControls $app)
-        if (Find-StockControl $controls 'Submit') {
-            $namedField = Find-StockControl $controls 'URL' 42
-            if ($namedField) { return $namedField }
-            $textFields = @($controls | Where-Object Role -eq 42)
-            if ($textFields.Count -eq 1) { return $textFields[0] }
-        }
+        Find-StockUrlField @(Get-StockControls $app)
     }
-    [FlClashLabInput]::Click($app.MainWindowHandle, $field)
+    [FlClashLabInput]::Invoke($app.MainWindowHandle, $field)
+    Start-Sleep -Milliseconds 350
+    $field = Find-StockUrlField @(Get-StockControls $app)
+    if (!$field) { throw 'STOCK_FLCLASH_URL_FIELD_LOST' }
+    if (!$field.Focused) { [FlClashLabInput]::Click($app.MainWindowHandle, $field) }
     $null = Wait-For 'STOCK_FLCLASH_FOREGROUND_UNAVAILABLE' 4 {
         [FlClashLabInput]::OwnsForeground($app.MainWindowHandle)
     }
-    [Windows.Forms.Clipboard]::SetText($url)
-    try {
-        [FlClashLabInput]::Paste()
-        Start-Sleep -Milliseconds 400
-        $submit = Wait-For 'STOCK_FLCLASH_URL_SUBMIT_UNAVAILABLE' 10 {
-            Find-StockControl @(Get-StockControls $app) 'Submit'
-        }
-        [FlClashLabInput]::Invoke($app.MainWindowHandle, $submit)
-    } finally {
-        if ([Windows.Forms.Clipboard]::GetText() -ceq $url) { [Windows.Forms.Clipboard]::Clear() }
+    Start-Sleep -Milliseconds 350
+    $field = Find-StockUrlField @(Get-StockControls $app)
+    if (!$field -or $field.Value) { throw 'STOCK_FLCLASH_URL_FIELD_NOT_EMPTY' }
+    [FlClashLabInput]::TypeText($app.MainWindowHandle, $url)
+    $null = Wait-For 'STOCK_FLCLASH_URL_INPUT_NOT_VERIFIED' 8 {
+        $current = Find-StockUrlField @(Get-StockControls $app)
+        $current -and $current.Value -ceq $url
     }
+    Write-Output 'FLCLASH_STOCK_WINDOWS_URL_INPUT=PASS'
+
+    $submit = Find-StockControl @(Get-StockControls $app) 'Submit'
+    if (!$submit) { throw 'STOCK_FLCLASH_URL_SUBMIT_UNAVAILABLE' }
+    [FlClashLabInput]::Click($app.MainWindowHandle, $submit)
+    Start-Sleep -Milliseconds 900
+    $controls = @(Get-StockControls $app)
+    $stillOpen = Find-StockControl $controls 'Submit'
+    $stillFilled = Find-StockUrlField $controls
+    if ($stillOpen -and $stillFilled -and $stillFilled.Value -ceq $url) {
+        [FlClashLabInput]::Invoke($app.MainWindowHandle, $stillOpen)
+    }
+    $null = Wait-For 'STOCK_FLCLASH_URL_DIALOG_DID_NOT_CLOSE' 8 {
+        $controls = @(Get-StockControls $app)
+        $controls.Count -gt 0 -and !(Find-StockControl $controls 'Submit')
+    }
+    Write-Output 'FLCLASH_STOCK_WINDOWS_URL_SUBMIT=PASS'
+}
+
+function Write-StockImportDiagnostic($fixture, [int]$expectedBytes) {
+    $receipt = Get-LocalJson $fixture.status_url
+    $matchesUA = $receipt.subscription_user_agent -ceq $stockUserAgent
+    Write-Output "FLCLASH_STOCK_SUBSCRIPTION=gets:$($receipt.subscription_hits);sent_bytes:$($receipt.subscription_bytes);expected_bytes:$expectedBytes;stock_ua:$matchesUA"
 }
 
 function Write-StockUiDiagnostic($app) {
@@ -265,7 +293,7 @@ try {
         $readiness.Trim() -ceq 'WINDOWS_STOCK_ORIGIN_READY=1'
     }
     $fixture = Get-Content -Raw -LiteralPath $readyFile | ConvertFrom-Json
-    if ($fixture.subscription_url -notmatch '^http://127\.0\.0\.1:[0-9]{1,5}/[a-z0-9._/-]+$' -or
+    if ($fixture.subscription_url -notmatch '^http://127\.0\.0\.1:[0-9]{1,5}/profile\.yaml$' -or
         $fixture.download_url -cne 'http://198.18.0.2:18090/download' -or
         $fixture.upload_url -cne 'http://198.18.0.2:18090/upload' -or
         $fixture.download_bytes -ne 4194304 -or $fixture.upload_bytes -ne 1048576 -or
@@ -273,8 +301,10 @@ try {
         $fixture.status_url -cne ([Uri]::new([Uri]$fixture.subscription_url, '/status')).AbsoluteUri) {
         throw 'DISPOSABLE_ORIGIN_RECEIPT_INVALID'
     }
+    $expectedProfileBytes = (Get-Item -LiteralPath $profileFile).Length
+    $expectedProfileDigest = (Get-FileHash -LiteralPath $profileFile).Hash
     $initial = Get-LocalJson $fixture.status_url
-    if ($initial.subscription_hits -ne 0 -or $initial.last_handshake_time_sec -ne 0 -or
+    if ($initial.subscription_hits -ne 0 -or $initial.subscription_bytes -ne 0 -or $initial.last_handshake_time_sec -ne 0 -or
         $initial.download_requests -ne 0 -or $initial.upload_requests -ne 0) {
         throw 'DISPOSABLE_ORIGIN_INITIAL_STATE_UNEXPECTED'
     }
@@ -289,16 +319,27 @@ try {
     $app = Start-Process -FilePath $appPath -WorkingDirectory $binary.DirectoryName -PassThru `
         -RedirectStandardOutput (Join-Path $scratch 'app.stdout') -RedirectStandardError (Join-Path $scratch 'app.stderr')
     Invoke-StockImport $app $fixture.subscription_url
+    $null = Wait-For 'STOCK_FLCLASH_SUBSCRIPTION_REQUEST_NOT_OBSERVED' 12 {
+        $receipt = Get-LocalJson $fixture.status_url
+        if ($receipt.subscription_hits -gt 1) { throw 'STOCK_FLCLASH_SUBSCRIPTION_REPEAT_REQUEST' }
+        if ($receipt.subscription_hits -eq 1 -and $receipt.subscription_user_agent -cne $stockUserAgent) {
+            throw 'STOCK_FLCLASH_SUBSCRIPTION_USER_AGENT_UNVERIFIED'
+        }
+        $receipt.subscription_hits -eq 1
+    }
+    $null = Wait-For 'STOCK_FLCLASH_SUBSCRIPTION_RESPONSE_INCOMPLETE' 5 {
+        $receipt = Get-LocalJson $fixture.status_url
+        $receipt.subscription_hits -eq 1 -and $receipt.subscription_bytes -eq $expectedProfileBytes
+    }
+    Write-StockImportDiagnostic $fixture $expectedProfileBytes
     $null = Wait-For 'STOCK_FLCLASH_PROFILE_NOT_IMPORTED' 20 {
         $directory = Join-Path $supportDir 'profiles'
         if (Test-Path -LiteralPath $directory) {
             $profiles = @(Get-ChildItem -LiteralPath $directory -File -Filter '*.yaml')
-            $profiles.Count -eq 1 -and $profiles[0].Length -eq (Get-Item -LiteralPath $profileFile).Length
+            $profiles.Count -eq 1 -and $profiles[0].Length -eq $expectedProfileBytes -and
+            (Get-FileHash -LiteralPath $profiles[0].FullName).Hash -ceq $expectedProfileDigest
         }
     }
-    $imported = Get-LocalJson $fixture.status_url
-    if ($imported.subscription_hits -ne 1 -or $imported.subscription_user_agent -cne
-        'FlClash/v0.8.96 clash-verge Platform/windows') { throw 'STOCK_FLCLASH_SUBSCRIPTION_USER_AGENT_UNVERIFIED' }
     Write-Output 'FLCLASH_STOCK_WINDOWS_REMOTE_IMPORT=PASS'
 
     $stage = 'TUN'
@@ -340,6 +381,10 @@ try {
     Write-Output 'FLCLASH_STOCK_WINDOWS_NORMAL_STOP=PASS'
 } catch {
     Write-Output "FLCLASH_STOCK_WINDOWS_FAILURE_STAGE=$stage"
+    if ($stage -eq 'IMPORT') {
+        try { Write-StockImportDiagnostic $fixture $expectedProfileBytes }
+        catch { Write-Output 'FLCLASH_STOCK_SUBSCRIPTION_DIAGNOSTIC=unavailable' }
+    }
     if ($stage -in 'IMPORT','TUN','NORMAL_STOP') {
         try { Write-StockUiDiagnostic $app }
         catch { Write-Output "FLCLASH_STOCK_WINDOW_DIAGNOSTIC=$($_.Exception.GetType().Name)" }

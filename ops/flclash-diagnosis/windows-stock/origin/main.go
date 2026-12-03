@@ -202,6 +202,7 @@ func run(profilePath, readyPath string) error {
 	tunnelMux.HandleFunc("POST /upload", bench.upload)
 	controlMux := http.NewServeMux()
 	var subscriptionHits atomic.Uint64
+	var subscriptionBytes atomic.Uint64
 	var subscriptionUA atomic.Value
 	controlMux.HandleFunc("GET /profile.yaml", func(w http.ResponseWriter, r *http.Request) {
 		subscriptionUA.Store(r.UserAgent())
@@ -209,7 +210,11 @@ func run(profilePath, readyPath string) error {
 		w.Header().Set("Content-Type", "application/yaml")
 		w.Header().Set("Content-Disposition", `attachment; filename="windows-stock-lab.yaml"`)
 		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write(profile)
+		w.Header().Set("Content-Length", strconv.Itoa(len(profile)))
+		sent, err := w.Write(profile)
+		if err == nil {
+			subscriptionBytes.Add(uint64(sent))
+		}
 	})
 	controlMux.HandleFunc("GET /status", func(w http.ResponseWriter, _ *http.Request) {
 		status, err := peer.IpcGet()
@@ -222,6 +227,7 @@ func run(profilePath, readyPath string) error {
 			"download_requests": bench.downloadRequests.Load(), "download_bytes": bench.downloaded.Load(),
 			"upload_requests": bench.uploadRequests.Load(), "upload_bytes": bench.uploaded.Load(),
 			"subscription_hits": subscriptionHits.Load(), "subscription_user_agent": userAgent,
+			"subscription_bytes": subscriptionBytes.Load(),
 		}
 		for _, line := range strings.Split(status, "\n") {
 			key, value, _ := strings.Cut(line, "=")

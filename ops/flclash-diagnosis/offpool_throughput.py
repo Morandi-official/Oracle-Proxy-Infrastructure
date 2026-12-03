@@ -25,10 +25,10 @@ ADDRESS = ipaddress.IPv4Address('5.180.211.133')
 TEST_IP = '10.254.254.254'
 
 
-def wave(address, route, *, upload):
+def wave(address, route, *, upload, amount_mib):
     started = time.monotonic()
     with ThreadPoolExecutor(STREAMS) as executor:
-        pending = [executor.submit(transfer, address, route, upload=upload, limit_rate='3M')
+        pending = [executor.submit(transfer, address, route, upload=upload, limit_rate='3M', amount_mib=amount_mib)
                    for _ in range(STREAMS)]
         rows = [test.result() for test in pending]
     seconds = time.monotonic() - started
@@ -38,8 +38,9 @@ def wave(address, route, *, upload):
             'mbps': round(size * 8 / seconds / 1e6, 2) if complete else None, 'streams': rows}
 
 
-def sample(address, route):
-    return {'download': wave(address, route, upload=False), 'upload': wave(address, route, upload=True)}
+def sample(address, route, *, amount_mib=None):
+    return {'download': wave(address, route, upload=False, amount_mib=amount_mib),
+            'upload': wave(address, route, upload=True, amount_mib=amount_mib)}
 
 
 def snapshot(child):
@@ -105,7 +106,8 @@ def measure_direct_hysteria(binary, command):
     direct = verify_exit(ADDRESS, DIRECT)
     if str(direct) == expected:
         raise RuntimeError('OFFPOOL_CLIENT_DIRECT_ROUTE_NOT_INDEPENDENT')
-    print('OFFPOOL_CLOUVIDER_DIRECT=' + json.dumps(sample(ADDRESS, DIRECT)), flush=True)
+    amount_mib = 16
+    print('OFFPOOL_CLOUVIDER_DIRECT=' + json.dumps(sample(ADDRESS, DIRECT, amount_mib=amount_mib)), flush=True)
     password = secrets.token_urlsafe(32)
     with relay(command, {'direct_source': str(direct), 'password': password}, port=8443) as (receipt, _):
         if receipt['gateway'] != expected:
@@ -116,13 +118,12 @@ def measure_direct_hysteria(binary, command):
         baseline = {'mixed-port': 7890, 'allow-lan': False, 'bind-address': '127.0.0.1', 'ipv6': False,
                     'mode': 'rule', 'tun': {'enable': False}, 'experimental': {'quic-go-disable-gso': True},
                     'proxies': [node], 'rules': ['MATCH,Benchmark']}
-        paced = deepcopy(baseline)
-        paced['proxies'][0].update(up='72 Mbps', down='62 Mbps')
-        for arm, profile in (('direct_hysteria_default', baseline), ('direct_hysteria_paced', paced)):
-            with running_core(binary, profile):
-                verify_exit(ADDRESS, PROXY, expected)
-                result = sample(ADDRESS, PROXY)
-            print('OFFPOOL_CLOUVIDER_SAMPLE=' + json.dumps({'arm': arm, **result}), flush=True)
+        node.update(up='72 Mbps', down='62 Mbps')
+        with running_core(binary, baseline):
+            verify_exit(ADDRESS, PROXY, expected)
+            result = sample(ADDRESS, PROXY, amount_mib=amount_mib)
+        arm = 'direct_hysteria_paced_sustained'
+        print('OFFPOOL_CLOUVIDER_SAMPLE=' + json.dumps({'arm': arm, **result}), flush=True)
 
 
 if __name__ == '__main__':

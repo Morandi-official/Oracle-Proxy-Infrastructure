@@ -23,6 +23,7 @@ SERVER_DEV = "flab-wan-s"
 CLIENT_OUTER = "192.0.2.1"
 SERVER_OUTER = "192.0.2.2"
 HYSTERIA_PORT = 52443
+HYSTERIA_IN_WIREGUARD = "hysteria2_over_wireguard"
 CERT_NAME = "hysteria.fixture.invalid"
 DELAY_MS = 120
 NETEM_SEEDS = (612401, 839521)
@@ -63,7 +64,7 @@ def serve_origin(protocol):
         raise RuntimeError("ISOLATED_ORIGIN_NAMESPACE_REQUIRED")
     # The TCP origin independently identifies the final leg. The server's
     # local Hysteria2 relay reaches the same URL from its own tunnel address.
-    if protocol == "hysteria2":
+    if protocol in ("hysteria2", HYSTERIA_IN_WIREGUARD):
         fixture.CLIENT_IP = fixture.SERVER_IP
     with http.server.ThreadingHTTPServer((fixture.SERVER_IP, fixture.SERVER_PORT), fixture.BulkOrigin) as server:
         server.serve_forever()
@@ -85,8 +86,9 @@ def configure_lab(base, keeper, server):
         run(*prefix, "ip", "link", "set", dev, "up")
         # Avoid handing batches to netem as one deliberately impaired packet.
         run(*prefix, "ethtool", "-K", dev, "gro", "off", "gso", "off", "tso", "off")
-        if run(*prefix, "ip", "-4", "route", "show", "default"):
-            raise RuntimeError("DEFAULT_ROUTE_REFUSED")
+        for family in ("-4", "-6"):
+            if run(*prefix, "ip", family, "route", "show", "default"):
+                raise RuntimeError("DEFAULT_ROUTE_REFUSED")
     run(*server, "ip", "link", "add", fixture.INTERFACE, "type", "wireguard")
     server_key = run("wg", "genkey")
     server_public = run("wg", "pubkey", stdin=server_key + "\n")
@@ -101,7 +103,14 @@ def configure_lab(base, keeper, server):
     run(*server, "ip", "addr", "add", fixture.SERVER_IP + "/24", "dev", fixture.INTERFACE)
     run(*server, "ip", "link", "set", fixture.INTERFACE, "mtu", "1420", "up")
     wg = fixture.render_config(server_public, client_key)
-    wg["proxies"][0]["server"] = SERVER_OUTER
+    outer_node, = wg["proxies"]
+    outer_node["server"] = SERVER_OUTER
+    # The client can contact the physical listener, but cannot route directly
+    # to the inner Hysteria2 listener or the origin on that same address.
+    physical = subprocess.run(["ip", "-4", "route", "get", fixture.SERVER_IP],
+                              capture_output=True, timeout=5)
+    if physical.returncode == 0:
+        raise RuntimeError("DIRECT_ROUTE_TO_TUNNEL_ORIGIN_REFUSED")
 
     cert = base / "hysteria.crt"
     key = base / "hysteria.key"
@@ -112,13 +121,14 @@ def configure_lab(base, keeper, server):
     pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
     password = secrets.token_urlsafe(32)
     server_config = base / "hysteria-server.json"
-    write_json(server_config, {
+    standalone_server = {
         "mode": "rule", "log-level": "warning", "ipv6": False, "tun": {"enable": False},
         "experimental": {"quic-go-disable-gso": True},
         "listeners": [{"name": "lab-in", "type": "hysteria2", "listen": SERVER_OUTER, "port": HYSTERIA_PORT,
                        "users": {"lab": password}, "certificate": str(cert), "private-key": str(key)}],
         "rules": [f"IP-CIDR,{fixture.SERVER_IP}/32,DIRECT,no-resolve", "MATCH,REJECT"],
-    })
+    }
+    write_json(server_config, standalone_server)
     # Both stock Hysteria2 sides leave bandwidth unspecified (stock BBR).
     hysteria = {
         "mixed-port": 7890, "allow-lan": False, "bind-address": "127.0.0.1", "ipv6": False,
@@ -128,7 +138,20 @@ def configure_lab(base, keeper, server):
                      "password": password, "sni": CERT_NAME, "fingerprint": pin, "skip-cert-verify": False}],
         "rules": ["MATCH,Lab Hysteria2"],
     }
-    return wg, hysteria, server_config, client_public
+    listener, = standalone_server["listeners"]
+    nested_server_file = base / "hysteria-inside-wireguard-server.json"
+    write_json(nested_server_file, {
+        **standalone_server, "listeners": [dict(listener, listen=fixture.SERVER_IP)],
+        "rules": [f"AND,((IP-CIDR,{fixture.SERVER_IP}/32,no-resolve),"
+                  f"(DST-PORT,{fixture.SERVER_PORT}),(NETWORK,TCP)),DIRECT", "MATCH,REJECT"],
+    })
+    h2_node, = hysteria["proxies"]
+    inner_name = "Lab Hysteria2 via WireGuard"
+    inner_node = dict(h2_node, name=inner_name, server=fixture.SERVER_IP)
+    inner_node["dialer-proxy"] = outer_node["name"]
+    nested = {**hysteria, "proxies": [outer_node, inner_node], "rules": ["MATCH," + inner_name]}
+    return (("wireguard", wg, None), ("hysteria2", hysteria, server_config),
+            (HYSTERIA_IN_WIREGUARD, nested, nested_server_file)), client_public
 
 
 def supports_netem_seed():
@@ -194,6 +217,13 @@ def sample(direction, payload):
                 mbps=round(count * 8 / duration / 1_000_000, 3) if complete and duration > 0 else None)
 
 
+def peer_transfer(server, peer):
+    key, received, sent = fixture.run(*server, "wg", "show", fixture.INTERFACE, "transfer").split()
+    if key != peer:
+        raise RuntimeError("UNEXPECTED_WIREGUARD_TRANSFER_IDENTITY")
+    return int(received), int(sent)
+
+
 def trial(binary, server, base, config, hysteria_server, peer, protocol, loss, round_number, seeded):
     folder = base / f"{protocol}-{loss}-{round_number}"
     folder.mkdir()
@@ -202,10 +232,13 @@ def trial(binary, server, base, config, hysteria_server, peer, protocol, loss, r
     fixture.run(str(binary), "-t", "-d", str(folder), "-f", str(client_config))
     seeds = netem(server, loss, round_number, seeded)
     before = link_evidence(server)
+    uses_wireguard = protocol in ("wireguard", HYSTERIA_IN_WIREGUARD)
+    peer_before = peer_transfer(server, peer) if uses_wireguard else None
+    peer_bytes = None
     with ExitStack() as context:
         context.enter_context(child([*server, sys.executable, "-B", SCRIPT, "--origin", protocol]))
         h2 = None
-        if protocol == "hysteria2":
+        if hysteria_server is not None:
             h2 = context.enter_context(child([*server, binary, "-d", base, "-f", hysteria_server]))
         process = context.enter_context(child([binary, "-d", folder, "-f", client_config]))
         wait_ready(process, h2)
@@ -213,10 +246,14 @@ def trial(binary, server, base, config, hysteria_server, peer, protocol, loss, r
         for repetition in (1, 2):
             for direction in ("download", "upload"):
                 samples.append(dict(repetition=repetition, **sample(direction, base / "bulk")))
-        if protocol == "wireguard":
+        if uses_wireguard:
             key, stamp = fixture.run(*server, "wg", "show", fixture.INTERFACE, "latest-handshakes").split()
             if key != peer or int(stamp) <= 0:
                 raise RuntimeError("AUTHENTICATED_WIREGUARD_PEER_REQUIRED")
+            after = peer_transfer(server, peer)
+            peer_bytes = {name: value - start for name, value, start in zip(("rx", "tx"), after, peer_before)}
+            if min(peer_bytes.values()) <= 0:
+                raise RuntimeError("WIREGUARD_PEER_TRANSFER_NOT_OBSERVED")
         evidence = {name: {field: value - before[name][field] for field, value in current.items()}
                     for name, current in link_evidence(server).items()}
         if min(link["packets"] for link in evidence.values()) <= 0:
@@ -225,7 +262,8 @@ def trial(binary, server, base, config, hysteria_server, peer, protocol, loss, r
             link["observed_drop_percent"] = round(100 * link["drops"] / (link["packets"] + link["drops"]), 4)
             link["seed"] = seeds[name]
     print("FLCLASH_HIGH_LATENCY_AB=" + json.dumps(dict(protocol=protocol, round=round_number,
-          rtt_added_ms=2 * DELAY_MS, quic_gso_disabled=protocol == "hysteria2", seeded=seeded,
+          rtt_added_ms=2 * DELAY_MS, quic_gso_disabled=hysteria_server is not None,
+          authenticated_wireguard_peer_bytes=peer_bytes, seeded=seeded,
           netem_loss_percent_each_direction=loss, netem=evidence, samples=samples), separators=(",", ":")), flush=True)
     if loss == 0 and not all(row["complete"] for row in samples):
         raise RuntimeError("ZERO_LOSS_REFERENCE_TRANSFER_INCOMPLETE")
@@ -233,24 +271,26 @@ def trial(binary, server, base, config, hysteria_server, peer, protocol, loss, r
 
 def main(binary):
     fixture.require_disposable_namespace()
-    with tempfile.TemporaryDirectory(prefix="flclash-high-latency-") as working, child(["unshare", "-n", "sleep", "750"]) as keeper:
+    with tempfile.TemporaryDirectory(prefix="flclash-high-latency-") as working, child(["unshare", "-n", "sleep", "900"]) as keeper:
         folder = Path(working)
         server = server_namespace(keeper)
-        wg, hysteria, server_config, peer = configure_lab(folder, keeper, server)
-        fixture.run(*server, str(binary), "-t", "-d", str(folder), "-f", str(server_config))
+        profiles, peer = configure_lab(folder, keeper, server)
+        for _, _, server_config in profiles:
+            if server_config is not None:
+                fixture.run(*server, str(binary), "-t", "-d", str(folder), "-f", str(server_config))
         (folder / "bulk").write_bytes(fixture.PAYLOAD)
         seeded = supports_netem_seed()
-        profiles = (("wireguard", wg), ("hysteria2", hysteria))
         # Pair each supported seed across protocols. Older iproute2 leaves
         # netem randomized, so repeat the lossy comparison in opposite order.
-        for round_number, (loss, order) in enumerate(((0, profiles), (0.17, profiles[::-1]), (0.17, profiles))):
-            for protocol, config in order:
+        standalone, nested = profiles[:2], profiles[2:]
+        for round_number, (loss, order) in enumerate(((0, profiles), (0.17, standalone[::-1] + nested), (0.17, standalone))):
+            for protocol, config, server_config in order:
                 trial(binary, server, folder, config, server_config, peer, protocol, loss, round_number, seeded)
     print("FLCLASH_HIGH_LATENCY_ISOLATED_AB_COMPLETE=PASS", flush=True)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--origin" and sys.argv[2] in ("wireguard", "hysteria2"):
+    if len(sys.argv) == 3 and sys.argv[1] == "--origin" and sys.argv[2] in ("wireguard", "hysteria2", HYSTERIA_IN_WIREGUARD):
         serve_origin(sys.argv[2])
     elif len(sys.argv) == 2:
         main(Path(sys.argv[1]).resolve(strict=True))

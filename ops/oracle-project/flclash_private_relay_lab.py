@@ -214,9 +214,9 @@ def temporary_names(token):
     return ROOT / name, name, 'opxrl' + token
 
 
-def stage(directory, unit, password):
+def stage(directory, unit, password, *, executable_directory=None):
     archive = directory / 'mihomo.gz'
-    executable = directory / 'mihomo'
+    executable = (executable_directory or directory) / 'mihomo'
     run(['curl', '-q', '--fail', '--silent', '--show-error', '--location', '--max-redirs', '3',
          '--proto', '=https', '--proto-redir', '=https', '--connect-timeout', '6', '--max-time', '30',
          '--max-filesize', str(ARCHIVE_SIZE), '--output', str(archive), ARCHIVE_URL], timeout=32)

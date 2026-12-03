@@ -1,0 +1,51 @@
+name: Stock FlClash Android APK lab
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Test size
+        type: choice
+        options: [smoke, throughput]
+        default: smoke
+
+permissions:
+  contents: read
+
+jobs:
+  stock-vpn:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
+      - name: Prepare the KVM runner and Android SDK
+        run: |
+          test -e /dev/kvm
+          sudo apt-get update
+          sudo apt-get install -y wireguard-tools
+          sdkmanager 'emulator' 'system-images;android-29;default;x86_64' 'platforms;android-36' 'build-tools;36.0.0'
+      - name: Verify the released FlClash APK and build the measurement app
+        run: |
+          stock="$RUNNER_TEMP/FlClash-0.8.96-android-x86_64.apk"
+          curl --fail --silent --show-error --location --retry 2 --max-time 120 \
+            'https://github.com/concord-net/FlClash/releases/download/v0.8.96/FlClash-0.8.96-android-x86_64.apk' \
+            --output "$stock"
+          printf '%s  %s\n' c114791c3e8319d23fca353c57c8664d113c666341476c980d19005838d42f0b "$stock" | sha256sum --check
+          bash ops/flclash-diagnosis/android-stock/build-probe.sh "$RUNNER_TEMP/FlClashLabProbe.apk"
+      - name: Compare direct and VPN traffic from the Android app
+        env:
+          FLCLASH_STOCK_LAB_MODE: ${{ inputs.mode }}
+        run: |
+          sudo env ANDROID_HOME="$ANDROID_HOME" FLCLASH_STOCK_DISPOSABLE_CI=1 \
+            unshare --net bash ops/flclash-diagnosis/android-stock/run-lab.sh \
+            "$RUNNER_TEMP/FlClash-0.8.96-android-x86_64.apk" "$RUNNER_TEMP/FlClashLabProbe.apk" "$FLCLASH_STOCK_LAB_MODE"

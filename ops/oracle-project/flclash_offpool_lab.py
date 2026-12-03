@@ -10,9 +10,11 @@ from pathlib import Path
 import re
 import secrets
 import shlex
+import shutil
 import signal
 import socket
 import sqlite3
+import stat
 import sys
 import time
 
@@ -152,6 +154,7 @@ def remove_peer_and_route(public_key):
 
 def cleanup_locked(token):
     directory, unit, lease_set = lab.temporary_names(token)
+    executable_directory = Path('/opt') / unit
     receipt = directory / 'offpool.json'
     if not receipt.exists():
         lab.clean(token)
@@ -172,6 +175,13 @@ def cleanup_locked(token):
         row = shlex.split(line)
         if row[:2] == ['-A', 'INPUT'] and unit in row:
             lab.run([*prefix, '-D', 'INPUT', *row[2:]])
+    if executable_directory.exists():
+        info = executable_directory.lstat()
+        marker = executable_directory / 'probe-owner'
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022
+                or not marker.is_file() or marker.is_symlink() or marker.read_text() != token):
+            raise RuntimeError('OFFPOOL_EXECUTABLE_DIRECTORY_UNTRUSTED')
+        shutil.rmtree(executable_directory)
     lab.clean(token)
 
 
@@ -197,6 +207,7 @@ def staging(request):
     gateway, source_ip, endpoint, server_key = scope(public)
     token = secrets.token_hex(8)
     directory, unit, lease_set = lab.temporary_names(token)
+    executable_directory = Path('/opt') / unit
     timer = unit + '-cleanup'
     deadline = time.monotonic() + lab.MAX_SECONDS - 5
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as lock:
@@ -209,7 +220,12 @@ def staging(request):
             directory.mkdir()
             directory.chmod(0o711)
             (directory / 'offpool.json').write_text(json.dumps({'public_key': public}))
-            executable, config, pin, credentials = lab.stage(directory, unit, value['password'])
+            executable_directory.mkdir()
+            (executable_directory / 'probe-owner').write_text(token)
+            executable_directory.chmod(0o711)
+            executable, config, pin, credentials = lab.stage(
+                directory, unit, value['password'], executable_directory=executable_directory,
+            )
             config['experimental'] = {'quic-go-disable-gso': True}
             if scope(public) != (gateway, source_ip, endpoint, server_key) or deadline - time.monotonic() < 25:
                 raise RuntimeError('OFFPOOL_SCOPE_CHANGED')

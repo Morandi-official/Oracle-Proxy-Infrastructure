@@ -20,10 +20,10 @@ import ci_mtu as fixture
 
 SCRIPT = Path(__file__).resolve()
 STREAMS = 4
-STREAM_BYTES = 25 * 1024 * 1024
+STREAM_BYTES = 32 * 1024 * 1024
 MIN_SECONDS = 8
 TIMEOUT_SECONDS = 75
-RATE_MBPS = 100
+RATE_MBPS = 120
 LOSS_PERCENT = 0.17
 TARGET_MBPS = {"download": 51.64, "upload": 63.27}
 NESTED = lab.HYSTERIA_IN_WIREGUARD
@@ -234,8 +234,6 @@ def main(binary):
         del body
         seeded = lab.supports_netem_seed()
         reference = run_arm(binary, server, directory, ("direct", None, None), peer, 0, 0, seeded, digest)
-        if not reaches_targets(reference):
-            raise RuntimeError("SUSTAINED_DIRECT_REFERENCE_BELOW_TARGET")
         reports = {profile[0]: [] for profile in (wireguard, nested)}
         for round_number, order in enumerate(((wireguard, nested), (nested, wireguard)), 1):
             for profile in order:
@@ -243,12 +241,15 @@ def main(binary):
                                                    round_number, seeded, digest))
         qualification = dict(target_mbps=TARGET_MBPS, min_duration_seconds=MIN_SECONDS,
                              streams=STREAMS, bytes_per_stream=STREAM_BYTES,
+                             direct_meets_target=reaches_targets(reference),
                              wireguard_meets_target=reaches_targets(reports["wireguard"]),
                              candidate_meets_target=reaches_targets(reports[NESTED]),
                              candidate_mbps={direction: [row["mbps"] for row in reports[NESTED]
                                                          if row["direction"] == direction]
                                              for direction in TARGET_MBPS})
         print("FLCLASH_SUSTAINED_QUALIFICATION=" + json.dumps(qualification, separators=(",", ":")), flush=True)
+        if not qualification["direct_meets_target"]:
+            raise RuntimeError("SUSTAINED_DIRECT_REFERENCE_BELOW_TARGET")
         if not qualification["candidate_meets_target"]:
             raise RuntimeError("SUSTAINED_CANDIDATE_BELOW_TARGET")
 

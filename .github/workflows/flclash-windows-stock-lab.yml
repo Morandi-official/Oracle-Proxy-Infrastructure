@@ -1,0 +1,29 @@
+name: Verify stock FlClash v0.8.96 on Windows with a disposable WireGuard peer
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  stock-app:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.4'
+          cache-dependency-path: ops/flclash-diagnosis/windows-stock/origin/go.sum
+      - name: Build the loopback WireGuard peer and HTTP origin
+        shell: pwsh
+        working-directory: ops/flclash-diagnosis/windows-stock/origin
+        run: |
+          $env:CGO_ENABLED = '0'
+          go build -mod=readonly -trimpath -o "$env:RUNNER_TEMP\flclash-stock-origin.exe" .
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot build the local origin' }
+      - name: Import a temporary subscription and measure real Windows TUN traffic
+        shell: pwsh
+        run: |
+          powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File ops/flclash-diagnosis/windows-stock/measure.ps1 -Origin "$env:RUNNER_TEMP\flclash-stock-origin.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'Stock FlClash Windows acceptance failed' }

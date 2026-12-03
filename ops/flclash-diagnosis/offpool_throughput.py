@@ -23,16 +23,19 @@ from giant import public_address
 STREAMS = 4
 ADDRESS = ipaddress.IPv4Address('5.180.211.133')
 TEST_IP = '10.254.254.254'
+SECOND_PROXY = ['--socks5', '127.0.0.1:7892', '--noproxy', '']
 
 
-def wave(address, route, *, upload, amount_mib, repeats=1):
-    def stream():
+def wave(address, route, *, upload, amount_mib, repeats=1, secondary_route=None):
+    routes = (route,) if secondary_route is None else (route, secondary_route)
+
+    def stream(route):
         return [transfer(address, route, upload=upload, limit_rate='3M', amount_mib=amount_mib)
                 for _ in range(repeats)]
 
     started = time.monotonic()
     with ThreadPoolExecutor(STREAMS) as executor:
-        pending = [executor.submit(stream) for _ in range(STREAMS)]
+        pending = [executor.submit(stream, routes[index % len(routes)]) for index in range(STREAMS)]
         rows = [request for test in pending for request in test.result()]
     seconds = time.monotonic() - started
     complete = all(row['status'] == 'complete' for row in rows)
@@ -109,10 +112,12 @@ def measure_direct_hysteria(binary, command):
     direct = verify_exit(ADDRESS, DIRECT)
     if str(direct) == expected:
         raise RuntimeError('OFFPOOL_CLIENT_DIRECT_ROUTE_NOT_INDEPENDENT')
-    def sustained(route):
-        return {'download': wave(ADDRESS, route, upload=False, amount_mib=16),
+
+    def sustained(route, secondary_route=None):
+        return {'download': wave(ADDRESS, route, upload=False, amount_mib=16, secondary_route=secondary_route),
                 # The fixed origin rejects 16 MiB requests with HTTP 413.
-                'upload': wave(ADDRESS, route, upload=True, amount_mib=4, repeats=4)}
+                'upload': wave(ADDRESS, route, upload=True, amount_mib=4, repeats=4,
+                               secondary_route=secondary_route)}
 
     print('OFFPOOL_CLOUVIDER_DIRECT=' + json.dumps(sustained(DIRECT)), flush=True)
     password = secrets.token_urlsafe(32)
@@ -125,13 +130,16 @@ def measure_direct_hysteria(binary, command):
         nodes = [dict(node, name=name) for name in ('Benchmark A', 'Benchmark B')]
         baseline = {'mixed-port': 7890, 'allow-lan': False, 'bind-address': '127.0.0.1', 'ipv6': False,
                     'mode': 'rule', 'tun': {'enable': False}, 'experimental': {'quic-go-disable-gso': True},
-                    'proxies': nodes, 'proxy-groups': [{'name': 'Benchmark', 'type': 'load-balance',
-                        'strategy': 'round-robin', 'proxies': [item['name'] for item in nodes]}],
-                    'rules': ['MATCH,Benchmark']}
+                    'proxies': nodes, 'listeners': [{'name': 'benchmark-second', 'type': 'mixed',
+                                                  'listen': '127.0.0.1', 'port': 7892}],
+                    'rules': ['IN-NAME,benchmark-second,Benchmark B', 'MATCH,Benchmark A']}
+        # An automatic health check cannot reach its default target from the isolated relay.
+        # Send two streams per listener to exercise both QUIC sessions without health probes.
         with running_core(binary, baseline):
             verify_exit(ADDRESS, PROXY, expected)
-            result = sustained(PROXY)
-        arm = 'direct_hysteria_two_paced_sessions'
+            verify_exit(ADDRESS, SECOND_PROXY, expected)
+            result = sustained(PROXY, SECOND_PROXY)
+        arm = 'direct_hysteria_two_fixed_sessions'
         print('OFFPOOL_CLOUVIDER_SAMPLE=' + json.dumps({'arm': arm, **result}), flush=True)
 
 

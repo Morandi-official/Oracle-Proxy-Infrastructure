@@ -25,6 +25,7 @@ SERVER_OUTER = "192.0.2.2"
 HYSTERIA_PORT = 52443
 CERT_NAME = "hysteria.fixture.invalid"
 DELAY_MS = 120
+NETEM_SEEDS = (612401, 839521)
 fixture.PAYLOAD = b"\xa5" * (4 * 1024 * 1024)
 
 
@@ -113,6 +114,7 @@ def configure_lab(base, keeper, server):
     server_config = base / "hysteria-server.json"
     write_json(server_config, {
         "mode": "rule", "log-level": "warning", "ipv6": False, "tun": {"enable": False},
+        "experimental": {"quic-go-disable-gso": True},
         "listeners": [{"name": "lab-in", "type": "hysteria2", "listen": SERVER_OUTER, "port": HYSTERIA_PORT,
                        "users": {"lab": password}, "certificate": str(cert), "private-key": str(key)}],
         "rules": [f"IP-CIDR,{fixture.SERVER_IP}/32,DIRECT,no-resolve", "MATCH,REJECT"],
@@ -121,6 +123,7 @@ def configure_lab(base, keeper, server):
     hysteria = {
         "mixed-port": 7890, "allow-lan": False, "bind-address": "127.0.0.1", "ipv6": False,
         "tun": {"enable": False}, "mode": "rule", "log-level": "warning",
+        "experimental": {"quic-go-disable-gso": True},
         "proxies": [{"name": "Lab Hysteria2", "type": "hysteria2", "server": SERVER_OUTER, "port": HYSTERIA_PORT,
                      "password": password, "sni": CERT_NAME, "fingerprint": pin, "skip-cert-verify": False}],
         "rules": ["MATCH,Lab Hysteria2"],
@@ -128,10 +131,27 @@ def configure_lab(base, keeper, server):
     return wg, hysteria, server_config, client_public
 
 
-def netem(server, loss):
-    for prefix, dev in (([], CLIENT_DEV), (server, SERVER_DEV)):
+def supports_netem_seed():
+    result = subprocess.run(["tc", "qdisc", "add", "dev", "flab-probe", "root", "netem", "help"],
+                            capture_output=True, text=True, timeout=5)
+    return "seed SEED" in result.stderr
+
+
+def netem(server, loss, round_number, seeded):
+    seeds = {}
+    for name, prefix, dev, seed in (("client_egress", [], CLIENT_DEV, NETEM_SEEDS[0]),
+                                    ("server_egress", server, SERVER_DEV, NETEM_SEEDS[1])):
+        seed = seed + round_number if seeded else None
+        options = ["seed", str(seed)] if seed is not None else []
         fixture.run(*prefix, "tc", "qdisc", "replace", "dev", dev, "root", "handle", "1:", "netem",
-                    "limit", "20000", "delay", f"{DELAY_MS}ms", "loss", f"{loss}%")
+                    "limit", "20000", "delay", f"{DELAY_MS}ms", "loss", f"{loss}%", *options)
+        if seed is not None:
+            rows = json.loads(fixture.run(*prefix, "tc", "-d", "-j", "qdisc", "show", "dev", dev))
+            queue, = (item for item in rows if item["kind"] == "netem")
+            if queue["options"].get("seed") != seed:
+                raise RuntimeError("NETEM_CONFIGURED_SEED_NOT_VERIFIED")
+        seeds[name] = seed
+    return seeds
 
 
 def link_evidence(server):
@@ -174,13 +194,13 @@ def sample(direction, payload):
                 mbps=round(count * 8 / duration / 1_000_000, 3) if complete and duration > 0 else None)
 
 
-def trial(binary, server, base, config, hysteria_server, peer, protocol, loss):
-    folder = base / f"{protocol}-{loss}"
+def trial(binary, server, base, config, hysteria_server, peer, protocol, loss, round_number, seeded):
+    folder = base / f"{protocol}-{loss}-{round_number}"
     folder.mkdir()
     client_config = folder / "profile.json"
     write_json(client_config, config)
     fixture.run(str(binary), "-t", "-d", str(folder), "-f", str(client_config))
-    netem(server, loss)
+    seeds = netem(server, loss, round_number, seeded)
     before = link_evidence(server)
     with ExitStack() as context:
         context.enter_context(child([*server, sys.executable, "-B", SCRIPT, "--origin", protocol]))
@@ -201,7 +221,11 @@ def trial(binary, server, base, config, hysteria_server, peer, protocol, loss):
                     for name, current in link_evidence(server).items()}
         if min(link["packets"] for link in evidence.values()) <= 0:
             raise RuntimeError("IMPAIRED_OUTER_PATH_NOT_TRAVERSED")
-    print("FLCLASH_HIGH_LATENCY_AB=" + json.dumps(dict(protocol=protocol, rtt_added_ms=2 * DELAY_MS,
+        for name, link in evidence.items():
+            link["observed_drop_percent"] = round(100 * link["drops"] / (link["packets"] + link["drops"]), 4)
+            link["seed"] = seeds[name]
+    print("FLCLASH_HIGH_LATENCY_AB=" + json.dumps(dict(protocol=protocol, round=round_number,
+          rtt_added_ms=2 * DELAY_MS, quic_gso_disabled=protocol == "hysteria2", seeded=seeded,
           netem_loss_percent_each_direction=loss, netem=evidence, samples=samples), separators=(",", ":")), flush=True)
     if loss == 0 and not all(row["complete"] for row in samples):
         raise RuntimeError("ZERO_LOSS_REFERENCE_TRANSFER_INCOMPLETE")
@@ -209,16 +233,19 @@ def trial(binary, server, base, config, hysteria_server, peer, protocol, loss):
 
 def main(binary):
     fixture.require_disposable_namespace()
-    with tempfile.TemporaryDirectory(prefix="flclash-high-latency-") as working, child(["unshare", "-n", "sleep", "500"]) as keeper:
+    with tempfile.TemporaryDirectory(prefix="flclash-high-latency-") as working, child(["unshare", "-n", "sleep", "750"]) as keeper:
         folder = Path(working)
         server = server_namespace(keeper)
         wg, hysteria, server_config, peer = configure_lab(folder, keeper, server)
         fixture.run(*server, str(binary), "-t", "-d", str(folder), "-f", str(server_config))
         (folder / "bulk").write_bytes(fixture.PAYLOAD)
-        for loss, profiles in ((0, (("wireguard", wg), ("hysteria2", hysteria))),
-                               (0.17, (("hysteria2", hysteria), ("wireguard", wg)))):
-            for protocol, config in profiles:
-                trial(binary, server, folder, config, server_config, peer, protocol, loss)
+        seeded = supports_netem_seed()
+        profiles = (("wireguard", wg), ("hysteria2", hysteria))
+        # Pair each supported seed across protocols. Older iproute2 leaves
+        # netem randomized, so repeat the lossy comparison in opposite order.
+        for round_number, (loss, order) in enumerate(((0, profiles), (0.17, profiles[::-1]), (0.17, profiles))):
+            for protocol, config in order:
+                trial(binary, server, folder, config, server_config, peer, protocol, loss, round_number, seeded)
     print("FLCLASH_HIGH_LATENCY_ISOLATED_AB_COMPLETE=PASS", flush=True)
 
 

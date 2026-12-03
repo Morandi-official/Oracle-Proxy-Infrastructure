@@ -39,7 +39,8 @@ class FlClashTests(TestCase):
   row=FlClashProfile.objects.get();url=self.link(row.pk);body=self.download(url)
   self.assertEqual(body.status_code,200);data=json.loads(body.content);node=data['proxies'][0]
   self.assertEqual(node['type'],'wireguard');self.assertEqual(node['port'],51820);self.assertEqual(data['rules'],['MATCH,Proxy UDP']);self.assertEqual(data['proxy-groups'],[])
-  self.assertEqual(node['dns'],['https://1.1.1.1/dns-query']);self.assertTrue(node['remote-dns-resolve']);self.assertEqual(node['mtu'],1280);self.assertEqual(len(base64.b64decode(node['private-key'])),32)
+  self.assertEqual(node['dns'],['https://1.1.1.1/dns-query','https://8.8.8.8/dns-query'])
+  self.assertEqual(data['dns']['nameserver'],node['dns']);self.assertTrue(node['remote-dns-resolve']);self.assertEqual(node['mtu'],1280);self.assertEqual(len(base64.b64decode(node['private-key'])),32)
   self.assertTrue(node['ipv6'].startswith('fd42:6f70:78:77:'));self.assertTrue(data['dns']['respect-rules']);self.assertTrue(data['tun']['strict-route'])
   self.assertNotIn(node['private-key'],row.encrypted_material);self.assertNotIn(url.split('/')[-2],row.encrypted_material)
   listed=self.client.get('/api/flclash',secure=True).content.decode();self.assertNotIn(node['private-key'],listed);self.assertNotIn(url,listed)
@@ -85,6 +86,26 @@ class FlClashTests(TestCase):
                               '(DST-PORT,51820),(PROCESS-NAME,com.follow.clash)),DIRECT')
   self.assertEqual(json.loads(response.content),expected)
   self.assertEqual(self.engine.device_count(self.user['id']),1)
+ def test_flclash_split_and_alternate_udp_require_explicit_profile_options(self):
+  self.create();url=self.link(FlClashProfile.objects.get().pk)
+  default=json.loads(self.download(url).content)
+  self.assertNotIn('nameserver-policy',default['dns'])
+  self.assertEqual(default['rules'],['MATCH,Proxy UDP'])
+  split=json.loads(self.download(url+'?routing=cn-direct').content)
+  domains=[rule.split(',')[1] for rule in split['rules'][:-1]]
+  self.assertTrue({'baidu.com','bilibili.com','taobao.com','weixin.qq.com'}<=set(domains))
+  self.assertEqual(split['rules'],[f'DOMAIN-SUFFIX,{domain},DIRECT' for domain in domains]+default['rules'])
+  self.assertEqual(split['dns']['nameserver-policy'],{
+   f'+.{domain}':['udp://223.5.5.5#DIRECT','udp://119.29.29.29#DIRECT'] for domain in domains
+  })
+  self.assertEqual(split['dns']['nameserver'],default['dns']['nameserver'])
+  alternate=json.loads(self.download(url+'?udp=8443&compat=android-0.8.96').content)
+  expected=dict(default['proxies'][0],port=8443)
+  self.assertEqual(alternate['proxies'],[expected])
+  self.assertEqual(alternate['proxy-groups'],[])
+  self.assertIn('(DST-PORT,8443)',alternate['rules'][0])
+  self.assertEqual(alternate['rules'][-1],default['rules'][0])
+  self.assertEqual(json.loads(self.download(url+'?udp=443&routing=direct').content),default)
  def test_two_native_devices_leave_only_one_configuration_without_pending_refusal(self):
   for key in (base64.b64encode(bytes([14])*32).decode(),base64.b64encode(bytes([15])*32).decode()):
    self.engine.dispatch({'operation':'peer.enroll','actor':'local:1','data':{'public_key':key,'user_id':self.user['id'],'name':'native','machine_name':'native','client_version':'0.3.0','confirm':True}})

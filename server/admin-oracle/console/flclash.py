@@ -85,10 +85,11 @@ def material(row):
     except (InvalidToken,ValueError,UnicodeError):raise ValueError('PROFILE_KEY_UNAVAILABLE') from None
 
 
-def configuration(row,state,peer,private_key,*,android_0896=False):
+def configuration(row,state,peer,private_key,*,android_0896=False,cn_direct=False,alternate_udp=False):
     v4=next(str(ipaddress.ip_interface(a).ip) for a in peer['allowed_ips'] if ipaddress.ip_interface(a).version==4)
     v6info=ipv6_info()
     v6=next((str(ipaddress.ip_interface(a).ip) for a in peer['allowed_ips'] if ipaddress.ip_interface(a).version==6 and v6info and ipaddress.ip_interface(a).ip in ipaddress.ip_network(v6info['prefix'])),None)
+    tunnel_dns = ['https://1.1.1.1/dns-query', 'https://8.8.8.8/dns-query']
     # Dial the kernel's real UDP listener. 443 and 8443 only reach it through the
     # native-udp iptables REDIRECT rules, which some client networks drop; the
     # listen port is the one path that does not depend on that translation.
@@ -96,7 +97,7 @@ def configuration(row,state,peer,private_key,*,android_0896=False):
     node={'name':'Proxy UDP','type':'wireguard','server':transport_address(),'port':listen_port,
           'ip':v4,'private-key':private_key,'public-key':state['server_public_key'],
           'udp':True,'mtu':1280,'persistent-keepalive':25,'remote-dns-resolve':True,
-          'dns':['https://1.1.1.1/dns-query'],'allowed-ips':['0.0.0.0/0']+(['::/0'] if v6 else [])}
+          'dns':tunnel_dns,'allowed-ips':['0.0.0.0/0']+(['::/0'] if v6 else [])}
     if v6:node['ipv6']=v6
     catalog=endpoint_config.read();keys=state.get('endpoint_public_keys',{})
     if catalog and catalog['backup']['public_ipv4'] is not None and keys.get('backup'):
@@ -113,7 +114,13 @@ def configuration(row,state,peer,private_key,*,android_0896=False):
         # Fallback is UDP-only: all probes and requests use WireGuard nodes.
         group={'name':'Proxy UDP','type':'fallback','proxies':[n['name'] for n in nodes],
                'url':'https://1.1.1.1/cdn-cgi/trace','interval':30,'lazy':False,'timeout':5000}
-    else:nodes=[node];group=None
+    else:
+        # An explicitly selected alternate port still uses one WireGuard
+        # outbound. Concurrent outbounds with the same peer key can roam.
+        if alternate_udp and listen_port == 51820:
+            node['port'] = 8443
+        nodes = [node]
+        group = None
     rules = []
     if android_0896:
         # Android can capture sockets opened before the VPN starts. Relay only
@@ -124,16 +131,28 @@ def configuration(row,state,peer,private_key,*,android_0896=False):
                 f'AND,((IN-TYPE,TUN),(NETWORK,UDP),(IP-CIDR,{endpoint}/32,no-resolve),'
                 f'(DST-PORT,{item["port"]}),(PROCESS-NAME,com.follow.clash)),DIRECT'
             )
+    dns = {'enable':True,'ipv6':bool(v6),'enhanced-mode':'fake-ip',
+           'respect-rules':True,'nameserver':tunnel_dns,'proxy-server-nameserver':tunnel_dns}
+    if cn_direct:
+        # Restrict this opt-in to the named services and their asset domains.
+        # Using suffixes avoids requiring a GeoIP/GeoSite download at startup.
+        domains = (
+            'baidu.com', 'bdimg.com', 'bdstatic.com',
+            'bilibili.com', 'bilivideo.com', 'hdslb.com',
+            'taobao.com', 'tmall.com', 'alicdn.com', 'tbcdn.cn',
+            'weixin.qq.com', 'weixinbridge.com', 'qpic.cn', 'qlogo.cn',
+        )
+        rules.extend(f'DOMAIN-SUFFIX,{domain},DIRECT' for domain in domains)
+        local_dns = ['udp://223.5.5.5#DIRECT', 'udp://119.29.29.29#DIRECT']
+        dns['nameserver-policy'] = {f'+.{domain}':local_dns for domain in domains}
     rules.append('MATCH,Proxy UDP')
     # JSON is a strict YAML subset accepted by Mihomo and FlClash.
-    # Resolver packets use the same WireGuard outbound; numeric endpoint avoids
-    # a bootstrap DNS lookup. FlClash owns enabling its OS TUN / kill switch.
+    # A numeric WireGuard endpoint avoids a bootstrap DNS lookup. FlClash owns
+    # enabling its OS TUN / kill switch.
     return {'mixed-port':7890,'allow-lan':False,'bind-address':'127.0.0.1',
             'tun':{'enable':True,'stack':'mixed','auto-route':True,'strict-route':True,'auto-detect-interface':True,'dns-hijack':['any:53','tcp://any:53']},
             'mode':'rule','log-level':'warning','ipv6':bool(v6),
-            'dns':{'enable':True,'ipv6':bool(v6),'enhanced-mode':'fake-ip',
-                   'respect-rules':True,'nameserver':['https://1.1.1.1/dns-query'],
-                   'proxy-server-nameserver':['https://1.1.1.1/dns-query']},
+            'dns':dns,
             'proxies':nodes,'proxy-groups':[group] if group else [], 'rules':rules}
 
 
@@ -239,7 +258,11 @@ def download(request,profile_id,token):
             user_agent == ANDROID_0896_USER_AGENT
             or request.GET.get('compat') == 'android-0.8.96'
         )
-        data=configuration(row,state,peer,material(row)['private_key'],android_0896=android_0896)
+        data=configuration(
+            row,state,peer,material(row)['private_key'],android_0896=android_0896,
+            cn_direct=request.GET.get('routing') == 'cn-direct',
+            alternate_udp=request.GET.get('udp') == '8443',
+        )
         result=HttpResponse(json.dumps(data,ensure_ascii=False,indent=2)+'\n',content_type='application/yaml; charset=utf-8')
         patch_vary_headers(result, ['User-Agent'])
         result['Content-Disposition']='attachment; filename="Proxy-UDP.yaml"'

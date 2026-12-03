@@ -29,7 +29,7 @@ class IngressAccessTests(SimpleTestCase):
    before=flclash.configuration(row,state,peer,private)
    user['ingress']={'access':'backup','preferred':'backup'}
    after=flclash.configuration(row,state,peer,private)
-   android=flclash.configuration(row,state,peer,private,android_0896=True)
+   android=flclash.configuration(row,state,peer,private,android_0896=True,alternate_udp=True)
   self.assertEqual({node['server'] for node in before['proxies']},{PRIMARY,BACKUP})
   self.assertTrue(all(node['private-key']==private for node in before['proxies']+after['proxies']))
   self.assertEqual(before['proxy-groups'][0]['type'],'fallback');self.assertEqual(after['proxy-groups'][0]['proxies'][0],'备用 IP UDP')
@@ -38,6 +38,7 @@ class IngressAccessTests(SimpleTestCase):
    f'AND,((IN-TYPE,TUN),(NETWORK,UDP),(IP-CIDR,{endpoint}/32,no-resolve),'
    '(DST-PORT,51900),(PROCESS-NAME,com.follow.clash)),DIRECT' for endpoint in (BACKUP,PRIMARY)
   ]+after['rules'])
+  self.assertEqual(android['proxies'],after['proxies'])
 
  def test_client_state_primary_only_and_switched_default_keep_logical_endpoint(self):
   from django.utils import timezone

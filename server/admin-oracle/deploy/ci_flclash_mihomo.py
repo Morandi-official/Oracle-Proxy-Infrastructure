@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import socketserver
 import ssl
 import struct
 import subprocess
@@ -54,8 +55,23 @@ def main(binary):
  config=env['configuration'](None,listener_state,peer,client_private)
  assert len(config['proxies'])==1 and config['rules']==['MATCH,Proxy UDP'] and not config['proxy-groups']
  assert config['proxies'][0]['port']==LISTEN_PORT
- assert config['proxies'][0]['dns']==['https://1.1.1.1/dns-query']
- request_count=[0];dns_sources=[]
+ assert config['proxies'][0]['dns']==['https://1.1.1.1/dns-query','https://8.8.8.8/dns-query']
+ assert config['dns']['nameserver']==config['proxies'][0]['dns']
+ split_config=env['configuration'](None,listener_state,peer,client_private,cn_direct=True)
+ request_count=[0];dns_sources=[];direct_queries=[]
+ def dns_answer(body,ipv4,ipv6=None):
+  if not 12<=len(body)<=4096:return None
+  end=12;labels=[]
+  while end<len(body) and body[end]:
+   size=body[end];labels.append(body[end+1:end+1+size]);end+=1+size
+  end+=1
+  if end+4>len(body):return None
+  kind,cls=struct.unpack('!HH',body[end:end+4]);question=body[12:end+4]
+  target={1:ipv4,28:ipv6}.get(kind)
+  address=ipaddress.ip_address(target).packed if target else None
+  reply=body[:2]+struct.pack('!HHHHH',0x8180,1,1 if address else 0,0,0)+question
+  if address:reply+=b'\xc0\x0c'+struct.pack('!HHIH',kind,cls,60,len(address))+address
+  return reply,b'.'.join(labels)
  class Handler(http.server.BaseHTTPRequestHandler):
   def do_GET(self):
    request_count[0]+=1;body=b'SYNTHETIC_WG_ONLY_RESPONSE';self.send_response(200);self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
@@ -73,17 +89,18 @@ def main(binary):
    self.answer(self.rfile.read(length))
   def answer(self,body):
    dns_sources.append(self.client_address[0])
-   if not 12<=len(body)<=4096:self.send_error(400);return
-   end=12
-   while end<len(body) and body[end]:end+=1+body[end]
-   end+=1
-   if end+4>len(body):self.send_error(400);return
-   kind,cls=struct.unpack('!HH',body[end:end+4]);question=body[12:end+4]
-   address=ipaddress.ip_address('10.77.0.1' if kind==1 else 'fd42:6f70:78:77::1').packed if kind in (1,28) else None
-   reply=body[:2]+struct.pack('!HHHHH',0x8180,1,1 if address else 0,0,0)+question
-   if address:reply+=b'\xc0\x0c'+struct.pack('!HHIH',kind,cls,60,len(address))+address
+   answer=dns_answer(body,'10.77.0.1','fd42:6f70:78:77::1')
+   if not answer:self.send_error(400);return
+   reply,_=answer
    self.send_response(200);self.send_header('Content-Type','application/dns-message');self.send_header('Content-Length',str(len(reply)));self.end_headers();self.wfile.write(reply)
   def log_message(self,*args):pass
+ class DirectDNSHandler(socketserver.BaseRequestHandler):
+  def handle(self):
+   body,sock=self.request
+   answer=dns_answer(body,'127.0.0.1')
+   if answer:
+    reply,name=answer;direct_queries.append((name,self.client_address[0]))
+    sock.sendto(reply,self.client_address)
  class V6(http.server.ThreadingHTTPServer):address_family=socket.AF_INET6
  with tempfile.TemporaryDirectory() as directory:
   folder=Path(directory);keyfile=folder/'server.key';keyfile.write_text(private+'\n');keyfile.chmod(0o600)
@@ -93,6 +110,10 @@ def main(binary):
   run('ip','-6','addr','add','fd42:6f70:78:77::1/64','dev','wg0','nodad')
   run('ip','link','set','wg0','up')
   for server in (http.server.ThreadingHTTPServer(('10.77.0.1',18080),Handler),V6(('fd42:6f70:78:77::1',18080),Handler)):
+   threading.Thread(target=server.serve_forever,daemon=True).start()
+  direct_http=http.server.ThreadingHTTPServer(('127.0.0.1',18081),Handler)
+  direct_dns=socketserver.ThreadingUDPServer(('127.0.0.1',0),DirectDNSHandler)
+  for server in (direct_http,direct_dns):
    threading.Thread(target=server.serve_forever,daemon=True).start()
   # Private CA exists only in this disposable namespace. Keep TLS checking on;
   # trust it in the test child using Go's standard certificate-file mechanism.
@@ -105,11 +126,21 @@ def main(binary):
   threading.Thread(target=resolver.serve_forever,daemon=True).start()
   profile=folder/'profile.yaml';profile.write_text(json.dumps(config));profile.chmod(0o600)
   run(binary,'-t','-d',directory,'-f',str(profile))
+  profile.write_text(json.dumps(split_config))
+  run(binary,'-t','-d',directory,'-f',str(profile))
   print('ACTUAL_FLCLASH_EXPORT_ACCEPTED_BY_PINNED_MIHOMO=PASS',flush=True)
   # FlClash controls TUN privileges. This fixture exercises its SAME outbound
   # through HTTP proxy, with no OS route changes or production network access.
-  config['tun']['enable']=False;config['dns']['enable']=False
-  config['proxies'][0]['dns']=['https://10.77.0.1:18443/dns-query']
+  config=split_config
+  config['tun']['enable']=False
+  # The first in-tunnel resolver is unreachable; only the second can answer.
+  test_dns=['https://10.77.0.1:18442/dns-query','https://10.77.0.1:18443/dns-query']
+  config['proxies'][0]['dns']=test_dns
+  config['dns']['nameserver']=test_dns
+  config['dns']['proxy-server-nameserver']=test_dns
+  policy=config['dns']['nameserver-policy']
+  for domain in policy:
+   policy[domain]=[f'udp://127.0.0.1:{direct_dns.server_address[1]}#DIRECT']
   profile.write_text(json.dumps(config))
   child_env=os.environ.copy();child_env['SSL_CERT_FILE']=str(cert)
   process=subprocess.Popen([binary,'-d',directory,'-f',str(profile)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=child_env)
@@ -127,9 +158,13 @@ def main(binary):
    def fetch(url,timeout=8):return response(url,timeout)[1]
    for host in ('10.77.0.1','[fd42:6f70:78:77::1]'):
     expect_tunnel(response,'http://'+host+':18080/test',lambda:process.poll() is None)
+   expect_tunnel(response,'http://www.baidu.com:18081/test',lambda:process.poll() is None)
+   assert direct_queries and all(row==(b'www.baidu.com','127.0.0.1') for row in direct_queries)
+   observed_direct=len(direct_queries)
    expect_tunnel(response,'http://doh-wireguard-test.invalid:18080/test',lambda:process.poll() is None)
    assert dns_sources and all(ipaddress.ip_address(a)==ipaddress.ip_address('10.77.0.2') for a in dns_sources)
-   print('MIHOMO_REMOTE_DOH_REAL_TLS_DNS_THROUGH_WIREGUARD_NO_DIRECT_RESOLVER=PASS',flush=True)
+   assert len(direct_queries)==observed_direct
+   print('MIHOMO_OPT_IN_DOMAIN_SPLIT_AND_TUNNELED_DOH_FALLBACK=PASS',flush=True)
    rows=run('wg','show','wg0','transfer').splitlines();assert any(int(r.split()[1])>0 and int(r.split()[2])>0 for r in rows)
    assert any(int(r.split()[1])>0 for r in run('wg','show','wg0','latest-handshakes').splitlines())
    print(f'MIHOMO_EXPORT_REAL_WIREGUARD_UDP{LISTEN_PORT}_IPV4_AND_IPV6=PASS',flush=True)

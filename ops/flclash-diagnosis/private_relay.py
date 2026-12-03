@@ -18,6 +18,26 @@ from issued_profile import ANDROID_USER_AGENT, download_profile, issued_profile,
 from throughput import HOST as EXIT_CHECK_HOST, PROXY, running_core, verify_exit
 
 
+def verify_capacity(command):
+    result = subprocess.run(command, input='{"inspect_capacity":true}\n', capture_output=True, text=True, timeout=45)
+    try:
+        receipt = json.loads(result.stdout)
+        if (result.returncode or receipt["status"] != "CAPACITY" or type(receipt["free_ipv4"]) is not int
+                or type(receipt["reserved_device_rows"]) is not int
+                or not all(type(prefix) is int and 16 <= prefix <= 30 for prefix in receipt["ipv4_prefix_lengths"])):
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        for line in result.stdout[:4096].splitlines():
+            if re.fullmatch(r"PRIVATE_RELAY_ERROR=[A-Z0-9_]{1,90}", line):
+                print(line, flush=True)
+        raise RuntimeError("PRIVATE_RELAY_CAPACITY_UNVERIFIED") from None
+    print("PRIVATE_RELAY_CAPACITY=" + json.dumps({key: receipt[key] for key in (
+        "free_ipv4", "ipv4_prefix_lengths", "reserved_device_rows", "retired_device_rows")
+        if key in receipt}), flush=True)
+    if receipt["free_ipv4"] < 1:
+        raise RuntimeError("PRIVATE_RELAY_TUNNEL_IPV4_CAPACITY_EXHAUSTED")
+
+
 @contextmanager
 def relay(command, account_id, peer_key, password):
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -119,6 +139,7 @@ if __name__ == "__main__":
     try:
         if len(sys.argv) < 4 or not re.fullmatch(r"preflight [a-f0-9]{40}", sys.argv[-1]):
             raise RuntimeError("PRIVATE_RELAY_FORCED_PREFLIGHT_REQUIRED")
+        verify_capacity(sys.argv[2:])
         # Two serial 5 MiB pairs, through the same temporary registered peer.
         main(measure, quota_bytes=48 * 1024 * 1024)
     except Exception as error:

@@ -1,12 +1,14 @@
 """One short, private Hysteria2 relay for an issued disposable FlClash peer.
 
 The sealed project preflight calls serve() as root and retains SSH stdin.
-The first input line carries the account ID, public key and relay password.
+The first input line carries the account ID, public key and relay password,
+or requests a read-only capacity count for the current WireGuard pool.
 EOF or STOP on a subsequent line retires the relay. A separate transient
 timer also stops it and removes the rules and files if the caller disappears.
 """
 
 import base64
+from contextlib import closing
 import ctypes
 import fcntl
 import hashlib
@@ -23,7 +25,9 @@ import shlex
 import shutil
 import signal
 import socket
+import sqlite3
 import ssl
+import stat
 import subprocess
 import sys
 import time
@@ -41,6 +45,8 @@ MAX_QUOTA = 192 * 1024 * 1024
 MAX_SECONDS = 150
 ROOT = Path('/run')
 CGROUP = Path('/sys/fs/cgroup')
+LEDGER = Path('/var/lib/oracle-proxy-control/ledger.sqlite3')
+BACKUP_READY = Path('/run/oracle-proxy-control/ingress-ready')
 PREFIX = 'oracle-flclash-private-relay-'
 SCRIPT = Path(__file__).resolve()
 IPTABLES = ('iptables', '-w', '5', '-t', 'filter')
@@ -57,8 +63,7 @@ def run(args, *, input=None, accepted=(0,), timeout=8):
     return result
 
 
-def validate_request(raw):
-    value = json.loads(raw)
+def validate_request(value):
     if not isinstance(value, dict) or set(value) != {'account_id', 'peer_public_key', 'password'}:
         raise ValueError('RELAY_REQUEST_FIELDS')
     if not all(isinstance(field, str) for field in value.values()):
@@ -86,6 +91,62 @@ def stdin_line(deadline, limit):
             return bytes(data)
         data.extend(byte)
     raise ValueError('RELAY_INPUT_LIMIT')
+
+
+def candidate_networks(interfaces):
+    for interface in interfaces:
+        # Eligible prefixes have a network and broadcast address. Exclude the
+        # gateway from that prefix, just as the peer allocator does.
+        first = int(interface.network.network_address) + 1
+        last = int(interface.network.broadcast_address) - 1
+        gateway = int(interface.ip)
+        for start, stop in ((first, min(last, gateway - 1)), (max(first, gateway + 1), last)):
+            if start <= stop:
+                yield from ipaddress.summarize_address_range(ipaddress.IPv4Address(start), ipaddress.IPv4Address(stop))
+
+
+def inspect_capacity():
+    if os.geteuid() != 0:
+        raise RuntimeError('RELAY_CAPACITY_ROOT_REQUIRED')
+    rows = json.loads(run(['ip', '-j', '-4', 'address', 'show', 'dev', 'wg0']).stdout)
+    interfaces = [ipaddress.IPv4Interface(f"{row['local']}/{row['prefixlen']}") for item in rows
+                  for row in item['addr_info'] if row['family'] == 'inet']
+    interfaces = [item for item in interfaces if item.is_private and 16 <= item.network.prefixlen <= 30]
+
+    occupied = []
+    devices = ('wg0', 'wgopbackup') if BACKUP_READY.is_file() else ('wg0',)
+    for device in devices:
+        for row in run(['wg', 'show', device, 'allowed-ips']).stdout.splitlines():
+            _, addresses = row.split('\t', 1)
+            occupied.extend(ipaddress.ip_network(value) for value in addresses.replace(',', ' ').split()
+                            if value != '(none)')
+
+    # The active ledger uses WAL. Require existing sidecars so the inspection
+    # cannot create them to open the database, and read committed WAL changes.
+    for path in (LEDGER, Path(str(LEDGER) + '-wal'), Path(str(LEDGER) + '-shm')):
+        info = path.lstat()
+        if info.st_uid != 0 or not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
+            raise RuntimeError('RELAY_CAPACITY_LEDGER_NOT_VERIFIED')
+    reserved_device_rows = 0
+    retired_device_rows = 0
+    with closing(sqlite3.connect(LEDGER.as_uri() + '?mode=ro', uri=True, timeout=3)) as db:
+        db.execute('PRAGMA query_only=ON')
+        for addresses, retired in db.execute('''
+            SELECT d.addresses, EXISTS(SELECT 1 FROM deleted_devices WHERE key=d.key)
+                OR EXISTS(SELECT 1 FROM revoked_devices WHERE key=d.key)
+            FROM devices AS d
+        '''):
+            reserved_device_rows += 1
+            retired_device_rows += retired
+            occupied.extend(ipaddress.ip_network(value) for value in json.loads(addresses))
+
+    reserved = list(ipaddress.collapse_addresses(network for network in occupied if network.version == 4))
+    free = sum(network.num_addresses - sum(min(network.num_addresses, used.num_addresses)
+                                           for used in reserved if network.overlaps(used))
+               for network in ipaddress.collapse_addresses(candidate_networks(interfaces)))
+    return {'status': 'CAPACITY', 'free_ipv4': free,
+            'ipv4_prefix_lengths': sorted(item.network.prefixlen for item in interfaces),
+            'reserved_device_rows': reserved_device_rows, 'retired_device_rows': retired_device_rows}
 
 
 def control_state():
@@ -314,13 +375,12 @@ def stop_now(_signum, _frame):
     raise InterruptedError('RELAY_INTERRUPTED')
 
 
-def private_relay():
+def private_relay(request):
     if os.geteuid() != 0 or platform.machine() != 'aarch64' or not (CGROUP / 'cgroup.controllers').is_file():
         raise RuntimeError('RELAY_ROOT_ARM64_CGROUPV2_REQUIRED')
     os.umask(0o077)
     for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, stop_now)
-    request = validate_request(stdin_line(time.monotonic() + 10, 4096))
     gateway, source = scope(request)
     token = secrets.token_hex(8)
     directory, unit, address_set = temporary_names(token)
@@ -356,7 +416,11 @@ def private_relay():
 
 def serve():
     try:
-        private_relay()
+        request = json.loads(stdin_line(time.monotonic() + 10, 4096))
+        if isinstance(request, dict) and set(request) == {'inspect_capacity'} and request['inspect_capacity'] is True:
+            print(json.dumps(inspect_capacity()), flush=True)
+            return
+        private_relay(validate_request(request))
     except Exception as error:
         code = str(error)
         safe = code if re.fullmatch(r'RELAY_[A-Z0-9_]{1,70}', code) else 'RELAY_FAILED_' + type(error).__name__.upper()

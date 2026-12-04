@@ -152,7 +152,7 @@ def listener_ready(port):
 
 
 @contextmanager
-def stock_client(binary, root, relay_port, secret, pin, *, adaptive_upload=False):
+def stock_client(binary, root, relay_port, secret, pin, *, upload_rate=None):
     root.mkdir(mode=0o700)
     port = free_port(socket.SOCK_STREAM)
     profile = render_hysteria2({
@@ -160,8 +160,10 @@ def stock_client(binary, root, relay_port, secret, pin, *, adaptive_upload=False
         'log-level': 'warning', 'ipv6': False, 'tun': {'enable': False},
         'rules': ['MATCH,Proxy UDP'], 'proxies': [],
     }, server='127.0.0.1', port=relay_port, sni=CERT_NAME, password=secret, fingerprint=pin, android_0896=True)
-    if adaptive_upload:
-        profile['proxies'][0].pop('up')
+    if upload_rate == 0:
+        profile['proxies'][0].pop('up', None)
+    elif upload_rate is not None:
+        profile['proxies'][0]['up'] = f'{upload_rate} Mbps'
     file = root / 'profile.yaml'
     file.write_text(json.dumps(profile), encoding='utf-8')
     checked = subprocess.run([binary, '-d', root, '-f', file, '-t'], stdout=subprocess.DEVNULL,
@@ -222,19 +224,22 @@ def compare_upload(core, root, port, password, pin, policy):
            'delay', '90ms', '8ms', 'rate', '12mbit', 'loss', '1%', 'limit', '160')
         tc('qdisc', 'add', 'dev', 'lo', 'parent', '1:3', 'handle', '30:', 'netem',
            'delay', '90ms', '3ms', 'rate', '100mbit', 'limit', '1800')
+        tc('filter', 'add', 'dev', 'lo', 'parent', '1:', 'protocol', 'ip', 'prio', '1', 'u32',
+           'match', 'ip', 'protocol', '17', '0xff', 'match', 'ip', 'dport', str(port), '0xffff',
+           'police', 'rate', '10mbit', 'burst', '12kb', 'conform-exceed', 'drop/continue')
         for direction, band in [('dport', '1:2'), ('sport', '1:3')]:
-            tc('filter', 'add', 'dev', 'lo', 'parent', '1:', 'protocol', 'ip', 'prio', '1', 'u32',
+            tc('filter', 'add', 'dev', 'lo', 'parent', '1:', 'protocol', 'ip', 'prio', '2', 'u32',
                'match', 'ip', 'protocol', '17', '0xff', 'match', 'ip', direction, str(port), '0xffff',
                'flowid', band)
         # Unrelated loopback traffic, including SOCKS, goes to the unshaped band.
-        tc('filter', 'add', 'dev', 'lo', 'parent', '1:', 'protocol', 'ip', 'prio', '2', 'u32',
+        tc('filter', 'add', 'dev', 'lo', 'parent', '1:', 'protocol', 'ip', 'prio', '3', 'u32',
            'match', 'u32', '0', '0', 'flowid', '1:1')
 
         payload = secrets.token_bytes(2 * 1024 * 1024)
-        for index, adaptive in enumerate((False, True, True, False)):
+        for index, rate in enumerate((72, 0, 8, 18, 18, 8, 0, 72)):
             folder = root / f'comparison-{index}'
             before = policy.snapshot()['rx']
-            with stock_client(core, folder, port, password, pin, adaptive_upload=adaptive) as local:
+            with stock_client(core, folder, port, password, pin, upload_rate=rate) as local:
                 public_exit(local)
 
                 def transfer(lane):
@@ -253,11 +258,12 @@ def compare_upload(core, root, port, password, pin, policy):
                     await_value(policy.snapshot, lambda row: row['rx'] - before >= 3 * len(payload),
                                 'COMPARISON_UPLOAD_ACCOUNTING_MISSING')
                 print('FLCLASH_UPLOAD_COMPARISON=' + json.dumps({
-                    'mode': 'adaptive' if adaptive else 'fixed-72',
+                    'mode': 'adaptive' if rate == 0 else f'fixed-{rate}',
                     'completed': complete, 'mbps': round(24 * len(payload) / elapsed / 1e6, 2) if complete else None,
                     'elapsed_seconds': round(elapsed, 2), 'streams': rows,
                 }), flush=True)
         tc('-s', 'qdisc', 'show', 'dev', 'lo')
+        tc('-s', 'filter', 'show', 'dev', 'lo', 'parent', '1:')
     finally:
         tc('qdisc', 'del', 'dev', 'lo', 'root', 'handle', '1:')
 

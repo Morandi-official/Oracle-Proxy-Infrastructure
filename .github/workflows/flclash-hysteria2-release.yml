@@ -6,7 +6,7 @@ on:
       operation:
         description: Separate FlClash relay operation
         type: choice
-        options: [verify, deploy, rollback]
+        options: [verify, deploy, rollback, compare-upload]
         default: verify
 
 permissions:
@@ -68,8 +68,12 @@ jobs:
         run: |
           sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 -B ops/flclash-relay/test_stock_compat.py \
             --relay "$RUNNER_TEMP/flclash-relay-amd64" --core "$RUNNER_TEMP/flclash-0896-core"
+          if [[ "${{ inputs.operation }}" == compare-upload ]]; then
+            sudo python3 -B ops/flclash-relay/test_stock_compat.py --compare-upload \
+              --relay "$RUNNER_TEMP/flclash-relay-amd64" --core "$RUNNER_TEMP/flclash-0896-core"
+          fi
       - name: Apply or withdraw the separate service through pinned Oracle operations
-        if: inputs.operation != 'verify'
+        if: inputs.operation == 'deploy' || inputs.operation == 'rollback'
         env:
           CI_KEY: ${{ secrets.ORACLE_CI_OPS_KEY }}
           KNOWN_HOSTS: ${{ secrets.ORACLE_CI_KNOWN_HOSTS }}

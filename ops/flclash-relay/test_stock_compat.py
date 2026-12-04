@@ -2,6 +2,7 @@
 """Smoke-test the source-built relay with the core from stock FlClash v0.8.96."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
 import ipaddress
@@ -151,7 +152,7 @@ def listener_ready(port):
 
 
 @contextmanager
-def stock_client(binary, root, relay_port, secret, pin):
+def stock_client(binary, root, relay_port, secret, pin, *, adaptive_upload=False):
     root.mkdir(mode=0o700)
     port = free_port(socket.SOCK_STREAM)
     profile = render_hysteria2({
@@ -159,6 +160,8 @@ def stock_client(binary, root, relay_port, secret, pin):
         'log-level': 'warning', 'ipv6': False, 'tun': {'enable': False},
         'rules': ['MATCH,Proxy UDP'], 'proxies': [],
     }, server='127.0.0.1', port=relay_port, sni=CERT_NAME, password=secret, fingerprint=pin, android_0896=True)
+    if adaptive_upload:
+        profile['proxies'][0].pop('up')
     file = root / 'profile.yaml'
     file.write_text(json.dumps(profile), encoding='utf-8')
     checked = subprocess.run([binary, '-d', root, '-f', file, '-t'], stdout=subprocess.DEVNULL,
@@ -208,7 +211,58 @@ def check_transfer(port, root, *, upload):
         raise SmokeFailure('RELAY_HTTPS_UPLOAD_INCOMPLETE' if upload else 'RELAY_HTTPS_DOWNLOAD_INCOMPLETE')
 
 
-def run(core, relay):
+def compare_upload(core, root, port, password, pin, policy):
+    # Only the two QUIC directions on the fresh hosted runner get impairment.
+    def tc(*args):
+        subprocess.run(['tc', *args], check=True, timeout=5)
+
+    tc('qdisc', 'add', 'dev', 'lo', 'root', 'handle', '1:', 'prio')
+    try:
+        tc('qdisc', 'add', 'dev', 'lo', 'parent', '1:2', 'handle', '20:', 'netem',
+           'delay', '90ms', '8ms', 'rate', '12mbit', 'loss', '1%', 'limit', '160')
+        tc('qdisc', 'add', 'dev', 'lo', 'parent', '1:3', 'handle', '30:', 'netem',
+           'delay', '90ms', '3ms', 'rate', '100mbit', 'limit', '1800')
+        for direction, band in [('dport', '1:2'), ('sport', '1:3')]:
+            tc('filter', 'add', 'dev', 'lo', 'parent', '1:', 'protocol', 'ip', 'prio', '1', 'u32',
+               'match', 'ip', 'protocol', '17', '0xff', 'match', 'ip', direction, str(port), '0xffff',
+               'flowid', band)
+        # Unrelated loopback traffic, including SOCKS, goes to the unshaped band.
+        tc('filter', 'add', 'dev', 'lo', 'parent', '1:', 'protocol', 'ip', 'prio', '2', 'u32',
+           'match', 'u32', '0', '0', 'flowid', '1:1')
+
+        payload = secrets.token_bytes(2 * 1024 * 1024)
+        for index, adaptive in enumerate((False, True, True, False)):
+            folder = root / f'comparison-{index}'
+            before = policy.snapshot()['rx']
+            with stock_client(core, folder, port, password, pin, adaptive_upload=adaptive) as local:
+                public_exit(local)
+
+                def transfer(lane):
+                    result = curl(local, 'empty.php', payload=payload, maximum=8192,
+                                  file=folder / f'ack-{lane}', max_time=32)
+                    record = json.loads(result.stdout) if result.stdout else {}
+                    return {'complete': result.returncode == 0 and record.get('http_code') == 200
+                            and record.get('size_upload') == len(payload), 'curl_exit': result.returncode}
+
+                started = time.monotonic()
+                with ThreadPoolExecutor(3) as workers:
+                    rows = list(workers.map(transfer, range(3)))
+                elapsed = time.monotonic() - started
+                complete = all(row['complete'] for row in rows)
+                if complete:
+                    await_value(policy.snapshot, lambda row: row['rx'] - before >= 3 * len(payload),
+                                'COMPARISON_UPLOAD_ACCOUNTING_MISSING')
+                print('FLCLASH_UPLOAD_COMPARISON=' + json.dumps({
+                    'mode': 'adaptive' if adaptive else 'fixed-72',
+                    'completed': complete, 'mbps': round(24 * len(payload) / elapsed / 1e6, 2) if complete else None,
+                    'elapsed_seconds': round(elapsed, 2), 'streams': rows,
+                }), flush=True)
+        tc('-s', 'qdisc', 'show', 'dev', 'lo')
+    finally:
+        tc('qdisc', 'del', 'dev', 'lo', 'root', 'handle', '1:')
+
+
+def run(core, relay, comparison=False):
     if os.geteuid() != 0:
         raise SmokeFailure('ROOT_UNIX_POLICY_PEER_REQUIRED')
     os.umask(0o077)
@@ -235,6 +289,9 @@ def run(core, relay):
         with policy_server(sock, policy), daemon_log.open('wb') as log, child([relay], env=env, log=log) as daemon:
             await_value(lambda: daemon_log.read_bytes(), lambda data: b'FLCLASH_RELAY_READY' in data,
                         'RELAY_START_FAILED', process=daemon)
+            if comparison:
+                compare_upload(core, root, port, password, pin, policy)
+                return
             with stock_client(core, root / 'denied', port, secrets.token_urlsafe(32), pin) as denied:
                 failed = curl(denied, 'getIP.php', max_time=7)
                 if failed.returncode == 0:
@@ -265,9 +322,10 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--core', required=True, type=Path)
     parser.add_argument('--relay', required=True, type=Path)
+    parser.add_argument('--compare-upload', action='store_true')
     options = parser.parse_args()
     try:
-        run(options.core.resolve(strict=True), options.relay.resolve(strict=True))
+        run(options.core.resolve(strict=True), options.relay.resolve(strict=True), options.compare_upload)
     except SmokeFailure as exc:
         sys.exit(f'FLCLASH_RELAY_STOCK_SMOKE_FAILED={exc}')
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:

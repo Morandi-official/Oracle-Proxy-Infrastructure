@@ -66,6 +66,8 @@ class Hysteria2FlClashTests(unittest.TestCase):
     def test_android_replaces_legacy_carrier_rules_with_exact_relay_tuple(self):
         config = baseline(android=True)
         profile = rendered(config, android_0896=True)
+        self.assertNotIn('up', profile['proxies'][0])
+        self.assertEqual(profile['proxies'][0]['down'], '62 Mbps')
         self.assertEqual(profile['rules'], [_ANDROID_HYSTERIA, 'DOMAIN-SUFFIX,baidu.com,DIRECT', 'MATCH,Proxy UDP'])
         self.assertEqual(config, baseline(android=True))
         self.assertEqual(rendered(config)['rules'], baseline()['rules'])

@@ -129,6 +129,8 @@ class FlClashTests(TestCase):
     self.assertEqual(node['fingerprint'],options['fingerprint'])
     self.assertEqual(node['password'],flclash.relay_password(row, signing_key))
     self.assertNotIn('private-key',node)
+    self.assertEqual('up' in node, not agent.endswith('android'))
+    self.assertEqual(node['down'], '62 Mbps')
     self.assertEqual(any('PROCESS-NAME,com.follow.clash' in rule for rule in profile['rules']),agent.endswith('android'))
    self.assertEqual(self.engine.device_count(self.user['id']),1)
    self.engine.db.execute('INSERT INTO user_rates VALUES (?,?,?,?)',(self.user['id'],1,10000000,None))

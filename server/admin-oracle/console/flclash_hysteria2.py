@@ -46,9 +46,12 @@ def render_hysteria2(base, *, server, port, sni, password, android_0896=False, f
         'sni': sni.lower(),
         'password': password,
         'skip-cert-verify': False,
-        'up': '72 Mbps',
         'down': '62 Mbps',
     }
+    # Omit the fixed upload rate on this Android build so the stock client
+    # uses adaptive congestion control on its mobile uplink.
+    if not android_0896:
+        node['up'] = '72 Mbps'
     if fingerprint is not None:
         if not isinstance(fingerprint, str):
             raise ValueError('INVALID_HYSTERIA2_FINGERPRINT')

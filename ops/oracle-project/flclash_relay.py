@@ -359,16 +359,102 @@ def withdraw(manifest):
     MANIFEST.unlink()
 
 
+def origin_control():
+    """One bounded direct comparison on upgrade, independent of peer capacity."""
+    from concurrent.futures import ThreadPoolExecutor
+    # Run curl without service privileges or proxy environment variables.
+    nobody = pwd.getpwnam('nobody')
+    host = 'lon.speedtest.clouvider.net'
+    size = 4 * 1024 * 1024
+    def transfer(upload):
+        url = 'https://' + host + '/backend/'
+        args = ['curl', '-q', '--silent', '--fail', '--proto', '=https', '--http1.1',
+                '--resolve', host + ':443:5.180.211.133', '--max-time', '12', '--connect-timeout', '4',
+                '--limit-rate', '4M', '--output', '/dev/null', '--write-out', '%{json}']
+        args += (['-H', 'Expect:', '-H', 'Content-Type: application/octet-stream', '--data-binary', '@-',
+                  '--max-filesize', '8192', url + 'empty.php'] if upload else
+                 ['--max-filesize', str(size), url + 'garbage.php?ckSize=4'])
+        result = subprocess.run(args, input=bytes(size) if upload else b'', capture_output=True,
+                                cwd='/', env={'PATH': '/usr/bin:/bin'}, timeout=15,
+                                user=nobody.pw_uid, group=nobody.pw_gid, extra_groups=[])
+        report = json.loads(result.stdout)
+        return (result.returncode == 0 and report['http_code'] == 200
+                and report['size_upload' if upload else 'size_download'] == size)
+    for upload in (False, True):
+        start = time.monotonic()
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(transfer, [upload] * 6))
+        rate = 6 * size * 8 / (time.monotonic() - start) / 1e6
+        direction = 'UPLOAD' if upload else 'DOWNLOAD'
+        print('ORACLE_DIRECT_' + direction + '_MBPS=' + (f'{rate:.2f}' if all(results) else 'INCOMPLETE'), flush=True)
+
+
+def switch_release(target):
+    with tempfile.TemporaryDirectory(dir=CURRENT.parent) as stage:
+        link = Path(stage) / 'current'
+        link.symlink_to(target, target_is_directory=True)
+        link.replace(CURRENT)
+
+
+def upgrade(manifest, revision, stream, private, public):
+    # This upgrade only changes the unprivileged executable and resolver
+    # timeout. Other revisions or changes to policy require a full rollout.
+    if manifest['revision'] != 'c61f9cde053f45c626fcbc5422c3c90dfbea72f9':
+        raise RuntimeError('FLCLASH_RELAY_ROLLBACK_REQUIRED')
+    old = RELEASES / manifest['revision']
+    root_path(old, stat.S_ISDIR)
+    if unit_digest(content(old / 'relay', MAX_BINARY_SIZE)) != manifest['artifact']:
+        raise RuntimeError('FLCLASH_RELAY_PREDECESSOR_UNVERIFIED')
+    for unit, data in unit_files().items():
+        if content(UNIT_DIR / unit, 8192) != data:
+            raise RuntimeError('FLCLASH_RELAY_UNIT_CHANGE_REQUIRES_ROLLBACK')
+    resolver = CONFIG / 'resolv.conf'
+    previous = content(resolver, 1024)
+    if previous != b'nameserver 1.1.1.1\nnameserver 9.9.9.9\noptions timeout:2 attempts:2\n':
+        raise RuntimeError('FLCLASH_RELAY_RESOLVER_UNVERIFIED')
+    release, artifact = staged_release(revision, stream)
+    for name in ('policy.py', 'billing.py'):
+        if content(old / name) != content(release / name):
+            raise RuntimeError('FLCLASH_RELAY_POLICY_CHANGE_REQUIRES_ROLLBACK')
+    group = grp.getgrnam(ACCOUNT).gr_gid
+    if scope() != (private, public) or CURRENT.readlink() != old or active_manifest() != manifest:
+        raise RuntimeError('FLCLASH_RELAY_SCOPE_CHANGED')
+    verify_listener(private, group, old)
+    verify_profile(public)
+    try:
+        atomic(resolver, previous.replace(b'timeout:2', b'timeout:1'), 0o644)
+        switch_release(release)
+        command('systemctl', 'restart', RELAY, timeout=25)
+        verify_listener(private, group, release)
+        verify_profile(public)
+        save_json(MANIFEST, dict(manifest, revision=revision, artifact=artifact), 0o600)
+    except BaseException:
+        atomic(resolver, previous, 0o644)
+        switch_release(old)
+        command('systemctl', 'restart', RELAY, timeout=25)
+        verify_listener(private, group, old)
+        save_json(MANIFEST, manifest, 0o600)
+        print('FLCLASH_RELAY_PREVIOUS=RESTORED', flush=True)
+        raise
+    print('FLCLASH_RELAY_APPLY=UPGRADED', flush=True)
+    try:
+        origin_control()
+    except (OSError, KeyError, ValueError, subprocess.SubprocessError):
+        print('ORACLE_DIRECT_CONTROL=UNAVAILABLE', flush=True)
+
+
 def apply(revision, stream):
     private, public = scope()
     manifest = active_manifest()
     if manifest is not None:
-        if manifest['revision'] != revision or not (PROFILE.exists() and CURRENT.is_symlink()):
+        if not (PROFILE.exists() and CURRENT.is_symlink()):
             raise RuntimeError('FLCLASH_RELAY_ROLLBACK_REQUIRED')
         verify_installed_units(manifest)
-        release = RELEASES / revision
+        release = RELEASES / manifest['revision']
         if CURRENT.lstat().st_uid != 0 or CURRENT.readlink() != release:
             raise RuntimeError('FLCLASH_RELAY_CURRENT_LINK_UNVERIFIED')
+        if manifest['revision'] != revision:
+            return upgrade(manifest, revision, stream, private, public)
         _, artifact = staged_release(revision, stream)
         if artifact != manifest['artifact']:
             raise RuntimeError('FLCLASH_RELAY_RELEASE_INCONSISTENT')

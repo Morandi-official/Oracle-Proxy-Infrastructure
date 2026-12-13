@@ -30,8 +30,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: chen08209/Clash.Meta
-          ref: 0f7f05adff5e2c49775a112dcfe05a6aa36fda0c
-          path: flclash-0896-core
+          ref: fea29264f541cba170bb8b7dda84697aa1dbcc3b
+          path: flclash-095-core
           persist-credentials: false
       - if: inputs.operation != 'rollback'
         uses: actions/setup-go@v5
@@ -39,7 +39,7 @@ jobs:
           go-version: '1.26.4'
           cache-dependency-path: |
             ops/flclash-relay/go.sum
-            flclash-0896-core/go.sum
+            flclash-095-core/go.sum
       - name: Test the relay and build native and Oracle executables
         if: inputs.operation != 'rollback'
         working-directory: ops/flclash-relay
@@ -52,25 +52,25 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -p 'test_policy.py'
           go build -mod=readonly -trimpath -o "$RUNNER_TEMP/flclash-relay-amd64" .
           GOOS=linux GOARCH=arm64 go build -mod=readonly -trimpath -o "$RUNNER_TEMP/flclash-relay-arm64" .
-      - name: Build the stock v0.8.96 proxy core for the transport check
+      - name: Build the stock v0.9.5 proxy core for the transport check
         if: inputs.operation != 'rollback'
-        working-directory: flclash-0896-core
+        working-directory: flclash-095-core
         env:
           CGO_ENABLED: '0'
           GOTOOLCHAIN: local
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 0f7f05adff5e2c49775a112dcfe05a6aa36fda0c
+          test "$(git rev-parse HEAD)" = fea29264f541cba170bb8b7dda84697aa1dbcc3b
           git apply --unidiff-zero "$GITHUB_WORKSPACE/ops/flclash-diagnosis/flclash-0896-headless-listeners.patch"
-          go build -mod=readonly -tags with_gvisor -trimpath -o "$RUNNER_TEMP/flclash-0896-core" .
+          go build -mod=readonly -tags with_gvisor -trimpath -o "$RUNNER_TEMP/flclash-095-core" .
       - name: Validate authenticated stock-core traffic and rejected credentials
         if: inputs.operation != 'rollback'
         run: |
           sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 -B ops/flclash-relay/test_stock_compat.py \
-            --relay "$RUNNER_TEMP/flclash-relay-amd64" --core "$RUNNER_TEMP/flclash-0896-core"
+            --relay "$RUNNER_TEMP/flclash-relay-amd64" --core "$RUNNER_TEMP/flclash-095-core"
           if [[ "${{ inputs.operation }}" == compare-upload ]]; then
             sudo python3 -B ops/flclash-relay/test_stock_compat.py --compare-upload \
-              --relay "$RUNNER_TEMP/flclash-relay-amd64" --core "$RUNNER_TEMP/flclash-0896-core"
+              --relay "$RUNNER_TEMP/flclash-relay-amd64" --core "$RUNNER_TEMP/flclash-095-core"
           fi
       - name: Apply or withdraw the separate service through pinned Oracle operations
         if: inputs.operation == 'deploy' || inputs.operation == 'rollback'
@@ -105,7 +105,7 @@ jobs:
           executable="$RUNNER_TEMP/flclash-relay-arm64"
           python3 -c 'import hashlib,json,sys; from pathlib import Path; data=Path(sys.argv[1]).read_bytes(); print(json.dumps({"sha256":hashlib.sha256(data).hexdigest(),"size":len(data)}),flush=True); sys.stdout.buffer.write(data)' "$executable" |
             "${ssh_cmd[@]}" "install-runtime $GITHUB_SHA" | tee "$credentials_dir/relay.log"
-          grep -Eq '^FLCLASH_RELAY_APPLY=(ACTIVE|ALREADY_ACTIVE)$' "$credentials_dir/relay.log"
+          grep -Eq '^FLCLASH_RELAY_APPLY=(ACTIVE|ALREADY_ACTIVE|UPGRADED)$' "$credentials_dir/relay.log"
           if ! "${ssh_cmd[@]}" "deploy $GITHUB_SHA" </dev/null; then
             if grep -q '^FLCLASH_RELAY_APPLY=ACTIVE$' "$credentials_dir/relay.log"; then
               "${ssh_cmd[@]}" "rollback $GITHUB_SHA" </dev/null

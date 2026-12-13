@@ -21,7 +21,7 @@ git -C "$lab/core" checkout --detach FETCH_HEAD
 (cd ops/flclash-relay && go test -race -mod=readonly ./... && python -B -m unittest test_policy)
 ```
 
-测试通过 HTTP 视图签发同一设备的订阅，分别模拟两端默认 User-Agent，使用未经修改的内核执行 `-t` 检查。覆盖普通 WireGuard、指定分流及备用端口、普通 Hysteria2 与双向自适应四种组合。检查还覆盖令牌隔离、已限速账号拒绝、设备名额与撤销。使用说明和恢复原策略的方法见[账号管理](../../server/admin-oracle/ACCOUNT_MANAGEMENT.md#flclash-udp-配置)。
+测试通过 HTTP 视图签发同一设备的订阅，分别模拟两端默认 User-Agent，使用未经修改的内核执行 `-t` 检查。覆盖普通 WireGuard、指定分流及备用端口、普通 Hysteria2、高速与双向自适应五种组合。检查还覆盖令牌隔离、已限速账号拒绝、设备名额与撤销。使用说明和恢复原策略的方法见[账号管理](../../server/admin-oracle/ACCOUNT_MANAGEMENT.md#flclash-udp-配置)。
 
 ## 云端回环对照
 
@@ -37,6 +37,12 @@ git -C "$lab/core" checkout --detach FETCH_HEAD
 
 WireGuard 使用 `windows-stock/origin` 的临时对端和 HTTP 服务，上传 1 MiB、下载 4 MiB，目标是隧道内数字地址。Hysteria2 使用同版本服务端依赖和同样的窗口及速率目标，限制出口为本机临时 HTTP 服务，上传 2 MiB、下载 4 MiB。负载中每隔约 150 ms 发起一个小请求，表中先取每轮中位数，再取三轮中位数。两种协议的对端和上传大小不同，表格用于同协议内对照。模拟网络、短传输和主机调度均会影响结果。以上数据不代表 Oracle 公网、真机 TUN 或运营商线路。
 
+## 验证 50 Mbps 目标
+
+高速订阅的上行和下行目标均为 72 Mbps。服务端单流初始接收窗口由 2 MiB 调为 4 MiB，连接初始窗口由 4 MiB 调为 8 MiB，单连接总上限仍为 8 MiB。按上面的方法，在无额外随机丢包的 100 Mbps 对称模拟链路上，往返 270 ms，上传和下载各 16 MiB。两轮高速档的上传中位数为 61.10 Mbps，下载为 61.38 Mbps。仅比较接收窗口时，往返 350 ms，上传中位数从 54.44 提升至 58.79 Mbps。该实验无法预测公网限速或丢包。
+
+在 GitHub Actions 手动运行 `flclash-095-performance.yml`。选择 `issued` 测两端的实际订阅，选择 `compare` 比较候选速率。每次会占用一个独立 WireGuard 地址，撤销设备后地址仍保留。先查看 Oracle 预检的 `FLCLASH_FREE_IPV4`，为零时不要反复运行。测试使用独立临时账号，核对 HTTPS 出口后每方向并发传输六份 4 MiB 数据，按整组墙钟时间计算。只要有一份不完整就标为 INCOMPLETE。此测试使用对应内核的本地代理端口，不包含手机或 Windows 的系统 TUN 栈。
+
 ## 发布范围
 
-订阅更新需要发布管理控制台，清单校验前一版和新版本的四个文件。项目的常规预检不会替换正在运行的中继。TCP 拨号和 DNS 超时改动需要单独发布 ARM64 中继。已有其他版本运行时，安装器会返回 `FLCLASH_RELAY_ROLLBACK_REQUIRED`。撤下旧中继会中断现有 Hysteria2 会话，需安排维护窗口。刷新订阅本身不会替换中继。
+`flclash-hysteria2-release.yml` 在部署前构建 v0.9.5 内核，验证代理、计费及拒绝无效凭据。仅从已知版本 `c61f9cd` 升级且策略、计费、服务单元和旧二进制均通过校验时，可只重启中继。监听校验失败会恢复旧中继和 DNS 设置。切换可能中断已有 Hysteria2 会话。升级后用 48 MiB 固定 HTTPS 传输检查 Oracle 至伦敦测速站的直连吞吐。直连成绩不包含客户端到 Oracle 的链路。其他版本仍需按完整发布步骤操作。

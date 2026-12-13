@@ -19,7 +19,7 @@ import (
 
 const (
 	defaultAdminHost   = "vpn-admin.morandi.dpdns.org"
-	maxServerSendBytes = 62_000_000 / 8
+	maxServerSendBytes = 72_000_000 / 8
 	maxServerRecvBytes = 72_000_000 / 8
 )
 
@@ -73,9 +73,12 @@ func run() error {
 		TrafficLogger: policy,
 		Outbound:      outbound,
 		QUICConfig: server.QUICConfig{
-			InitialStreamReceiveWindow:     2 << 20,
-			MaxStreamReceiveWindow:         4 << 20,
-			InitialConnectionReceiveWindow: 4 << 20,
+			// At 72 Mbps and 350 ms RTT one flight is ~3 MiB. Let a single
+			// upload start without waiting for window growth. Keep the total
+			// credit per connection capped at 8 MiB, including parallel streams.
+			InitialStreamReceiveWindow:     4 << 20,
+			MaxStreamReceiveWindow:         8 << 20,
+			InitialConnectionReceiveWindow: 8 << 20,
 			MaxConnectionReceiveWindow:     8 << 20,
 			MaxIncomingStreams:             64,
 			MaxIdleTimeout:                 15 * time.Second,

@@ -362,7 +362,8 @@ def download(request,profile_id,token):
             adaptive = tuning == 'adaptive'
             data = render_hysteria2(
                 data, **relay[0], password=relay_password(row, relay[1]), android_0896=android_0896,
-                adaptive_upload=adaptive or (platform == 'android' and tuning != 'legacy'),
+                throughput=tuning == 'throughput' and not android_0896,
+                adaptive_upload=adaptive or (platform == 'android' and tuning not in ('legacy', 'throughput')),
                 adaptive_download=adaptive,
             )
             # The relay denies connections back into its host. Let FlClash

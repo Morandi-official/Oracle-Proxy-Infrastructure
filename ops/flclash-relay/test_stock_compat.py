@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Smoke-test the source-built relay with the core from stock FlClash v0.8.96."""
+"""Smoke-test the source-built relay with the core from stock FlClash v0.9.5."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -159,7 +159,7 @@ def stock_client(binary, root, relay_port, secret, pin, *, upload_rate=None):
         'mixed-port': port, 'allow-lan': False, 'bind-address': '127.0.0.1', 'mode': 'rule',
         'log-level': 'warning', 'ipv6': False, 'tun': {'enable': False},
         'rules': ['MATCH,Proxy UDP'], 'proxies': [],
-    }, server='127.0.0.1', port=relay_port, sni=CERT_NAME, password=secret, fingerprint=pin, android_0896=True)
+    }, server='127.0.0.1', port=relay_port, sni=CERT_NAME, password=secret, fingerprint=pin, throughput=True)
     if upload_rate == 0:
         profile['proxies'][0].pop('up', None)
     elif upload_rate is not None:
@@ -172,6 +172,7 @@ def stock_client(binary, root, relay_port, secret, pin, *, upload_rate=None):
         raise SmokeFailure('STOCK_PROFILE_PARSE_FAILED')
     with child([binary, '-d', root, '-f', file]) as process:
         await_value(lambda: listener_ready(port), bool, 'STOCK_HEADLESS_LISTENER_UNAVAILABLE', process=process)
+        time.sleep(.25)  # Listener bind precedes Mihomo tunnel readiness.
         yield port
 
 

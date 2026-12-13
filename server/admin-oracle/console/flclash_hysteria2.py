@@ -16,7 +16,7 @@ def _carrier_rule(server, port):
 
 
 def render_hysteria2(base, *, server, port, sni, password, android_0896=False, fingerprint=None,
-                     adaptive_upload=False, adaptive_download=False):
+                     adaptive_upload=False, adaptive_download=False, throughput=False):
     """Use the stock DNS/TUN settings with one directly reached Hysteria2 node.
 
     Supply the DNS SAN on a publicly trusted certificate for normal CA and
@@ -51,7 +51,7 @@ def render_hysteria2(base, *, server, port, sni, password, android_0896=False, f
     # A missing rate selects BBR in that direction. Keep the measured pacing
     # targets on stable links. These are not account limits or quota checks.
     if not adaptive_download:
-        node['down'] = '62 Mbps'
+        node['down'] = '72 Mbps' if throughput else '62 Mbps'
     if not (android_0896 or adaptive_upload):
         node['up'] = '72 Mbps'
     if fingerprint is not None:

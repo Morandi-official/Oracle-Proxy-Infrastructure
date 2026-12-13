@@ -250,7 +250,7 @@ def main():
      profiles_fixture[0]['hysteria2_available']=True
      page.evaluate("Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{window.copied=text}}})")
      page.evaluate('refreshFlClash()')
-     for label,suffix in [('复制 Hysteria2 订阅',''),('复制 Hysteria2 双向自适应订阅','&tuning=adaptive')]:
+     for label,suffix in [('复制 Hysteria2 订阅',''),('复制 Hysteria2 高速订阅','&tuning=throughput'),('复制 Hysteria2 双向自适应订阅','&tuning=adaptive')]:
       profile_row.get_by_role('button',name=label,exact=True).click()
       page.wait_for_function('url => window.copied === url',arg='https://management-fixture.invalid/fixture-relay/profile.yaml?transport=hysteria2'+suffix)
      assert engine.device_count(user['id'])==3

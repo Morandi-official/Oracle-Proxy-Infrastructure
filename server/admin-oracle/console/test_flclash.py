@@ -47,7 +47,7 @@ class FlClashTests(TestCase):
    for platform in ('android','windows'):
     headers={'User-Agent':f'FlClash/v0.9.5 clash-verge Platform/{platform}'}
     variants={'wireguard':wireguard,'split':wireguard+'?routing=cn-direct&udp=8443',
-              'hysteria2':relay,'adaptive':relay+'&tuning=adaptive'}
+              'hysteria2':relay,'adaptive':relay+'&tuning=adaptive','throughput':relay+'&tuning=throughput'}
     for mode,url in variants.items():
      with self.subTest(platform=platform,mode=mode),tempfile.TemporaryDirectory() as folder:
       response=Client().get(url,secure=True,headers=headers)
@@ -178,6 +178,10 @@ class FlClashTests(TestCase):
      self.assertEqual(response.status_code,200)
      return json.loads(response.content)
     fixed=fetch('&tuning=legacy')
+    fast=fetch('&tuning=throughput')
+    self.assertEqual(fast['proxies'][0]['down'],'72 Mbps')
+    fast['proxies'][0]['down']='62 Mbps'
+    self.assertEqual(fast,fixed)
     current=fetch('')
     adaptive=fetch('&tuning=adaptive')
     self.assertEqual(current['rules'],fixed['rules'])
@@ -190,6 +194,7 @@ class FlClashTests(TestCase):
     self.assertEqual(adaptive,current)
    self.assertEqual(self.engine.device_count(self.user['id']),1)
    self.engine.db.execute('INSERT INTO user_rates VALUES (?,?,?,?)',(self.user['id'],1,10000000,None))
+   self.assertEqual(self.download(relay_link+'&tuning=throughput').status_code,503)
    self.assertEqual(self.download(relay_link+'&tuning=adaptive').status_code,503)
    self.assertEqual(self.download(relay_link).status_code,503)
    self.assertEqual(self.download(original).status_code,200)

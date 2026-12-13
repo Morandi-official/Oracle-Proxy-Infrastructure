@@ -53,6 +53,14 @@ class Admin:
                 return response.read(262145)
         except urllib.error.HTTPError as error:
             if error.code != expected:
+                if error.code == 400 and path == "/api/flclash/create":
+                    try:
+                        code = json.loads(error.read(1024)).get("error")
+                    except (ValueError, AttributeError):
+                        code = None
+                    if code in ("SERVER_BUDGET_BLOCKED", "DEVICE_LIMIT_REACHED", "ACCOUNT_UNAVAILABLE",
+                                "CONTROL_SERVICE_UNAVAILABLE", "PROFILE_CREATE_REJECTED"):
+                        raise RuntimeError("ISSUE_" + code) from None
                 raise RuntimeError(f"ADMIN_HTTP_{error.code}") from None
             return b""
 

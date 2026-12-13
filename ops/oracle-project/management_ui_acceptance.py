@@ -102,6 +102,7 @@ def main():
        assert route.request.headers['x-csrftoken']=='synthetic-browser-only-token'
        action=route.request.post_data_json['action']
        if action=='link':data={'url':'https://management-fixture.invalid/fixture-import/profile.yaml'}
+       elif action=='hysteria2-link':data={'url':'https://management-fixture.invalid/fixture-relay/profile.yaml?transport=hysteria2'}
        else:
         assert action=='revoke';engine.dispatch({'operation':'peer.delete','actor':'github:204281968','data':{'public_key':base64.b64encode(bytes([9])*32).decode()}})
         profiles_fixture.clear();data={'deleted':True}
@@ -245,6 +246,14 @@ def main():
      expect(page.get_by_role('button',name='生成配置',exact=True)).to_be_disabled()
      with page.expect_download() as delivery:profile_row.get_by_role('button',name='下载配置',exact=True).click()
      config=json.loads(Path(delivery.value.path()).read_text());assert config['proxies'][0]['type']=='wireguard' and config['rules']==['MATCH,Proxy UDP']
+     expect(profile_row.get_by_role('button',name=re.compile('Hysteria2'))).to_have_count(0)
+     profiles_fixture[0]['hysteria2_available']=True
+     page.evaluate("Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{window.copied=text}}})")
+     page.evaluate('refreshFlClash()')
+     for label,suffix in [('复制 Hysteria2 订阅',''),('复制 Hysteria2 双向自适应订阅','&tuning=adaptive')]:
+      profile_row.get_by_role('button',name=label,exact=True).click()
+      page.wait_for_function('url => window.copied === url',arg='https://management-fixture.invalid/fixture-relay/profile.yaml?transport=hysteria2'+suffix)
+     assert engine.device_count(user['id'])==3
      profile_row.get_by_role('button',name='撤销',exact=True).click();expect(profile_row).to_have_count(0)
      assert engine.device_count(user['id'])==2
      print(f'SYNTHETIC_{name.upper()}_FLCLASH_CONFIRMED_DEVICE_CREATE_DOWNLOAD_REVOKE=PASS',flush=True)

@@ -13,7 +13,7 @@ FILES = tuple(Path(name) for name in (
     'static/console/app.js', 'static/console/style.css', 'templates/dashboard.html',
 ))
 HYSTERIA2_FILES = tuple(Path(name) for name in (
-    'console/flclash.py', 'console/flclash_hysteria2.py', 'static/console/app.js',
+    'console/flclash.py', 'console/flclash_hysteria2.py', 'static/console/app.js', 'templates/dashboard.html',
 ))
 
 

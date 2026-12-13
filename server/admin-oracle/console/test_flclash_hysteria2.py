@@ -88,7 +88,7 @@ class Hysteria2FlClashTests(unittest.TestCase):
             with self.subTest(overrides=overrides), self.assertRaises(ValueError):
                 rendered(baseline(), **overrides)
 
-    @unittest.skipUnless(os.environ.get('FLCLASH_STOCK_CORE'), 'provide the core pinned by stock FlClash v0.8.96')
+    @unittest.skipUnless(os.environ.get('FLCLASH_STOCK_CORE'), 'provide the core pinned by stock FlClash v0.9.5')
     def test_stock_core_parses_all_variants(self):
         binary = Path(os.environ['FLCLASH_STOCK_CORE']).resolve(strict=True)
         for android in (False, True):

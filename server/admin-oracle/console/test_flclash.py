@@ -1,9 +1,12 @@
 import base64
 import importlib.util
 import json
+import os
+import subprocess
 import tempfile
 import time
 from pathlib import Path
+from unittest import skipUnless
 from unittest.mock import patch
 from django.contrib.auth import get_user_model
 from django.contrib.auth.hashers import make_password
@@ -34,6 +37,25 @@ class FlClashTests(TestCase):
   return self.post('/api/flclash/create',{'user_id':self.user['id']})
  def link(self,pk):return self.post('/api/flclash/'+str(pk),{'action':'link'}).json()['url']
  def download(self,url):return self.client.get(url,secure=True)
+ @skipUnless(os.environ.get('FLCLASH_STOCK_CORE'), 'provide the CLI built from the FlClash v0.9.5 core')
+ def test_stock_core_accepts_issued_android_and_windows_subscriptions(self):
+  binary=Path(os.environ['FLCLASH_STOCK_CORE']).resolve(strict=True)
+  self.create();row=FlClashProfile.objects.get();wireguard=self.link(row.pk)
+  options={'server':'192.0.2.1','port':8443,'sni':'oracle-flclash-relay.invalid','fingerprint':'a'*64}
+  with patch.object(flclash,'relay_settings',return_value=(options,bytes(range(32)))):
+   relay=self.post(f'/api/flclash/{row.pk}',{'action':'hysteria2-link'}).json()['url']
+   for platform in ('android','windows'):
+    headers={'User-Agent':f'FlClash/v0.9.5 clash-verge Platform/{platform}'}
+    variants={'wireguard':wireguard,'split':wireguard+'?routing=cn-direct&udp=8443',
+              'hysteria2':relay,'adaptive':relay+'&tuning=adaptive'}
+    for mode,url in variants.items():
+     with self.subTest(platform=platform,mode=mode),tempfile.TemporaryDirectory() as folder:
+      response=Client().get(url,secure=True,headers=headers)
+      self.assertEqual(response.status_code,200)
+      profile=Path(folder)/'profile.yaml'
+      profile.write_bytes(response.content)
+      result=subprocess.run([binary,'-t','-d',folder,'-f',profile],timeout=20,capture_output=True)
+      self.assertEqual(result.returncode,0,'Stock core rejected the issued subscription')
  def test_actual_ledger_enrollment_unique_slot_encrypted_keys_and_udp_only_dualstack(self):
   created=self.create();self.assertEqual(created.status_code,201)
   row=FlClashProfile.objects.get();url=self.link(row.pk);body=self.download(url)
@@ -73,7 +95,7 @@ class FlClashTests(TestCase):
    default=self.download(url)
    response=self.client.get(url,secure=True,headers={'User-Agent':android})
    explicit=self.download(url+'?compat=android-0.8.96')
-   for user_agent in (android.replace('android','windows'),android.replace('0.8.96','0.9.5'),'clash-verge/v2.4.2'):
+   for user_agent in (android.replace('android','windows'),android.replace('0.8.96','0.8.97'),'clash-verge/v2.4.2'):
     with self.subTest(user_agent=user_agent):
      self.assertEqual(self.client.get(url,secure=True,headers={'User-Agent':user_agent}).content,default.content)
   self.assertEqual(response.status_code,200)
@@ -86,6 +108,23 @@ class FlClashTests(TestCase):
   expected['rules'].insert(0,'AND,((IN-TYPE,TUN),(NETWORK,UDP),(IP-CIDR,152.67.156.100/32,no-resolve),'
                               '(DST-PORT,51820),(PROCESS-NAME,com.follow.clash)),DIRECT')
   self.assertEqual(json.loads(response.content),expected)
+  self.assertEqual(self.engine.device_count(self.user['id']),1)
+ def test_stable_wireguard_paces_tcp_without_changing_routes_key_mtu_or_slot(self):
+  self.create();url=self.link(FlClashProfile.objects.get().pk)
+  for options in ('', '?routing=cn-direct&udp=8443'):
+   baseline=self.download(url+options)
+   expected=json.loads(baseline.content)
+   expected['tcp-concurrent']=True
+   expected['proxies'][0]['ip-stack']={'mode':'mips','congestion-controller':'bbr'}
+   for platform in ('android','windows'):
+    headers={'User-Agent':f'FlClash/v0.9.5 clash-verge Platform/{platform}'}
+    with self.subTest(platform=platform,options=options):
+     response=Client().get(url+options,secure=True,headers=headers)
+     self.assertEqual(json.loads(response.content),expected)
+     self.assertEqual(response['Subscription-Userinfo'],baseline['Subscription-Userinfo'])
+     self.assertIn('User-Agent',response['Vary'])
+     legacy=url+options+('&' if options else '?')+'tuning=legacy'
+     self.assertEqual(Client().get(legacy,secure=True,headers=headers).content,baseline.content)
   self.assertEqual(self.engine.device_count(self.user['id']),1)
  def test_flclash_split_and_alternate_udp_require_explicit_profile_options(self):
   self.create();url=self.link(FlClashProfile.objects.get().pk)
@@ -132,8 +171,26 @@ class FlClashTests(TestCase):
     self.assertEqual('up' in node, not agent.endswith('android'))
     self.assertEqual(node['down'], '62 Mbps')
     self.assertEqual(any('PROCESS-NAME,com.follow.clash' in rule for rule in profile['rules']),agent.endswith('android'))
+   for platform in ('android','windows'):
+    headers={'User-Agent':f'FlClash/v0.9.5 clash-verge Platform/{platform}'}
+    def fetch(suffix):
+     response=Client().get(relay_link+suffix,secure=True,headers=headers)
+     self.assertEqual(response.status_code,200)
+     return json.loads(response.content)
+    fixed=fetch('&tuning=legacy')
+    current=fetch('')
+    adaptive=fetch('&tuning=adaptive')
+    self.assertEqual(current['rules'],fixed['rules'])
+    self.assertEqual(current['rules'],[f'DOMAIN,{flclash.settings.ADMIN_HOST},DIRECT','MATCH,Proxy UDP'])
+    self.assertNotIn('tcp-concurrent',current)
+    self.assertEqual(fixed['proxies'][0].pop('up'),'72 Mbps')
+    if platform=='windows':self.assertEqual(current['proxies'][0].pop('up'),'72 Mbps')
+    self.assertEqual(current,fixed)
+    self.assertEqual(current['proxies'][0].pop('down'),'62 Mbps')
+    self.assertEqual(adaptive,current)
    self.assertEqual(self.engine.device_count(self.user['id']),1)
    self.engine.db.execute('INSERT INTO user_rates VALUES (?,?,?,?)',(self.user['id'],1,10000000,None))
+   self.assertEqual(self.download(relay_link+'&tuning=adaptive').status_code,503)
    self.assertEqual(self.download(relay_link).status_code,503)
    self.assertEqual(self.download(original).status_code,200)
    self.engine.db.execute('DELETE FROM user_rates')

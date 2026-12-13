@@ -15,7 +15,8 @@ def _carrier_rule(server, port):
             f'(DST-PORT,{port}),(PROCESS-NAME,com.follow.clash)),DIRECT')
 
 
-def render_hysteria2(base, *, server, port, sni, password, android_0896=False, fingerprint=None):
+def render_hysteria2(base, *, server, port, sni, password, android_0896=False, fingerprint=None,
+                     adaptive_upload=False, adaptive_download=False):
     """Use the stock DNS/TUN settings with one directly reached Hysteria2 node.
 
     Supply the DNS SAN on a publicly trusted certificate for normal CA and
@@ -46,11 +47,12 @@ def render_hysteria2(base, *, server, port, sni, password, android_0896=False, f
         'sni': sni.lower(),
         'password': password,
         'skip-cert-verify': False,
-        'down': '62 Mbps',
     }
-    # Omit the fixed upload rate on this Android build so the stock client
-    # uses adaptive congestion control on its mobile uplink.
-    if not android_0896:
+    # A missing rate selects BBR in that direction. Keep the measured pacing
+    # targets on stable links. These are not account limits or quota checks.
+    if not adaptive_download:
+        node['down'] = '62 Mbps'
+    if not (android_0896 or adaptive_upload):
         node['up'] = '72 Mbps'
     if fingerprint is not None:
         if not isinstance(fingerprint, str):

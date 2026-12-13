@@ -18,6 +18,7 @@ const (
 	maxUDPSockets      = 128
 	maxUDPDestinations = 32
 	maxDNSAddresses    = 8
+	tcpFallbackDelay   = 250 * time.Millisecond
 )
 
 var (
@@ -66,6 +67,7 @@ type publicOutbound struct {
 	local      map[netip.Addr]bool
 	denyHost   string
 	lookup     func(context.Context, string, string) ([]netip.Addr, error)
+	dial       func(context.Context, string, string) (net.Conn, error)
 	tcpPermits chan struct{}
 	udpPermits chan struct{}
 }
@@ -87,6 +89,7 @@ func newPublicOutbound(ip netip.Addr, denyHost string) (*publicOutbound, error) 
 	}
 	return &publicOutbound{
 		local: local, denyHost: denyHost, lookup: net.DefaultResolver.LookupNetIP,
+		dial:       (&net.Dialer{Timeout: 2 * time.Second}).DialContext,
 		tcpPermits: make(chan struct{}, maxTCPSockets), udpPermits: make(chan struct{}, maxUDPSockets),
 	}, nil
 }
@@ -186,18 +189,88 @@ func (o *publicOutbound) TCP(destination string) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	addresses, err := o.resolve(ctx, destination)
-	if err == nil {
-		dialer := net.Dialer{Timeout: 2 * time.Second}
-		for _, addr := range addresses {
-			var conn net.Conn
-			conn, err = dialer.DialContext(ctx, "tcp", addr.String())
-			if err == nil {
-				return &limitedTCP{Conn: conn, permits: o.tcpPermits}, nil
+	if err != nil {
+		<-o.tcpPermits
+		return nil, err
+	}
+	if len(addresses) == 1 {
+		conn, err := o.dial(ctx, "tcp", addresses[0].String())
+		if err != nil {
+			<-o.tcpPermits
+			return nil, err
+		}
+		return &limitedTCP{Conn: conn, permits: o.tcpPermits}, nil
+	}
+	return o.raceTCP(ctx, addresses)
+}
+
+// Keep the resolver's first choice, but try the other family next if present.
+// Only the numeric addresses already checked by resolve may be dialed.
+func (o *publicOutbound) raceTCP(ctx context.Context, addresses []netip.AddrPort) (net.Conn, error) {
+	for i := 1; i < len(addresses); i++ {
+		if addr := addresses[i]; addr.Addr().Is4() != addresses[0].Addr().Is4() {
+			copy(addresses[2:i+1], addresses[1:i])
+			addresses[1] = addr
+			break
+		}
+	}
+
+	type result struct {
+		conn net.Conn
+		err  error
+	}
+	// Each attempt owns one permit. An unbuffered handoff lets a late winner
+	// see cancellation and close its own socket once TCP has returned.
+	results := make(chan result)
+	active := 0
+	start := func() {
+		addr := addresses[0]
+		addresses = addresses[1:]
+		active++
+		go func() {
+			conn, err := o.dial(ctx, "tcp", addr.String())
+			select {
+			case results <- result{conn, err}:
+			case <-ctx.Done():
+				if conn != nil {
+					_ = conn.Close()
+				}
+				<-o.tcpPermits
+			}
+		}()
+	}
+	start() // TCP reserved the first permit before DNS.
+	timer := time.NewTimer(tcpFallbackDelay)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-timer.C:
+			// At capacity, keep trying serially with the original permit.
+			if len(addresses) > 0 && take(o.tcpPermits) {
+				start()
+			}
+		case r := <-results:
+			if r.err == nil {
+				conn := &limitedTCP{Conn: r.conn, permits: o.tcpPermits}
+				if err := ctx.Err(); err != nil {
+					_ = conn.Close()
+					return nil, err
+				}
+				return conn, nil
+			}
+			active--
+			if len(addresses) > 0 && ctx.Err() == nil {
+				start() // Immediate failure reuses the same permit.
+				continue
+			}
+			<-o.tcpPermits
+			if active == 0 {
+				return nil, r.err
 			}
 		}
 	}
-	<-o.tcpPermits
-	return nil, err
 }
 
 type pinnedUDP struct {

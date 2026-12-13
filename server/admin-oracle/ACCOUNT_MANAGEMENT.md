@@ -18,7 +18,19 @@ References:
 
 ## FlClash UDP 配置
 
-管理后台“FlClash · 仅 UDP”选择有剩余设备名额的用户后直接生成配置。每份配置有独立 WireGuard 密钥，计入原设备上限和用户共享流量配额。用“复制链接”交给对应用户，在 FlClash 添加链接；或下载 `Proxy-UDP.yaml` 后导入文件。生成内容是 Mihomo 接受的 JSON/YAML 格式，仅一个 WireGuard UDP 443 节点与 MATCH 规则，没有 DIRECT、QUIC、HTTPS 备用；UDP 失败时停止连通。普通网页的 TCP 会封装在 WireGuard UDP 隧道中，仍可使用。
+在管理后台的 **FlClash · 仅 UDP** 中为每台设备生成一份配置。Android 和 Windows 使用 [FlClash v0.9.5](https://github.com/concord-net/FlClash/releases/tag/v0.9.5) 时，保留默认 User-Agent，在客户端通过 URL 导入，选择规则模式并开启 TUN。服务端更新后，在原订阅上执行一次更新即可。Android 和 Windows 各用一份凭据，避免同一 WireGuard 密钥在设备之间反复切换。
+
+| 订阅按钮 | Android v0.9.5 | Windows v0.9.5 |
+| --- | --- | --- |
+| 复制订阅链接 | WireGuard，TCP 上传用 BBR | 同左 |
+| 复制 Hysteria2 订阅 | 自适应上传，下载目标 62 Mbps | 上传目标 72 Mbps，下载目标 62 Mbps |
+| 复制 Hysteria2 双向自适应订阅 | 上下行都用 BBR | 同左 |
+
+优先用原 WireGuard 链接。默认通过实际 UDP 监听端口（通常为 51820）连接，MTU 保留 1280，隧道内并发尝试同一目标的多个地址。有主备入口时保留用户的首选顺序，短时间内连续两次拨号失败可触发额外健康检查。若手动覆盖了 TCP 并发选项，以客户端设置为准。自定义 User-Agent 或通过浏览器下载的离线文件可能只得到通用配置。
+
+只有服务已就绪、账号允许主入口且未设置账号限速时，才可使用独立的 Hysteria2 链接。该协议使用 UDP 8443 和证书指纹校验，允许管理站点域名直连以刷新订阅。两种协议共用设备名额和配额。速率目标用于拥塞控制，实际吞吐取决于线路。传输大文件时网页卡顿可试双向自适应，它可能降低峰值下载速度。两种 Hysteria2 链接只差查询参数 `tuning=adaptive`，不要把 WireGuard 凭据用于 Hysteria2。
+
+要对比旧策略，在 v0.9.5 的 WireGuard 链接末尾加 `?tuning=legacy`，或在普通 Hysteria2 链接末尾加 `&tuning=legacy`。已有查询参数时用 `&`，已有 `tuning` 时只替换该值。恢复默认时移除这一参数并刷新。不要把测试链接粘贴到测速网站。
 
 链接和文件都是接入凭据，不能公开、写入工单或共用；每台设备单独创建。私钥和链接材料在数据库加密，列表与审计不返回密钥；SECRET_KEY 轮换后需重新签发。撤销会立即停止该设备，已下载配置同样失效，并删除 FlClash 配置数据库行及加密密钥材料。安全策略账本仅保留拒绝旧密钥和历史计费所需记录，不再在 FlClash 列表保留撤销行。创建中断的“待核查”项不会下发配置，可撤销后重建。账号禁用、到期、超额和总量保护沿用服务端策略。
 
@@ -41,4 +53,4 @@ FlClash 页面只选用户并生成配置，不再要求填写设备名或单独
 
 ### FlClash 节点 DNS
 
-WireGuard 节点自身的远程 DNS 与顶层 DNS 均使用 `https://1.1.1.1/dns-query`。仅设置顶层 DoH 不会覆盖节点 `remote-dns-resolve` 使用的解析器；节点仍走明文 UDP/53 时可能出现数字 IP 可访问、域名全部解析超时并导致本地 502 的情况。DoH 请求仍通过唯一的 WireGuard UDP 出站，TLS 校验保留，不新增 DIRECT 或 HTTPS VPN 备用。旧下载链接会渲染更新后的配置，无需重建密钥或新增名额；本地文件需重新下载/更新。主辅入口与端口策略不变。
+WireGuard 节点自身的远程 DNS 与顶层 DNS 均使用 `https://1.1.1.1/dns-query` 和 `https://dns.google/dns-query`。仅设置顶层 DoH 不会覆盖节点 `remote-dns-resolve` 使用的解析器；节点仍走明文 UDP/53 时可能出现数字 IP 可访问、域名全部解析超时并导致本地 502 的情况。DoH 请求仍通过唯一的 WireGuard UDP 出站，TLS 校验保留，不新增 DIRECT 或 HTTPS VPN 备用。旧下载链接会渲染更新后的配置，无需重建密钥或新增名额；本地文件需重新下载/更新。主辅入口与端口策略不变。

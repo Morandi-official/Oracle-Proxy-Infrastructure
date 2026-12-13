@@ -24,6 +24,10 @@ from .models import Audit, ClientAccount, FlClashProfile
 from .transports import transport_address, ipv6_info
 
 ANDROID_0896_USER_AGENT = ('flclash/v0.8.96', 'clash-verge', 'platform/android')
+STABLE_USER_AGENTS = {
+    ('flclash/v0.9.5', 'clash-verge', 'platform/android'): 'android',
+    ('flclash/v0.9.5', 'clash-verge', 'platform/windows'): 'windows',
+}
 RELAY_DIR = Path('/etc/oracle-flclash')
 
 
@@ -134,7 +138,8 @@ def relay_password(row, key):
     return identity + '.' + transport_secret(key, b'flclash-hysteria2/v1', identity)
 
 
-def configuration(row,state,peer,private_key,*,android_0896=False,cn_direct=False,alternate_udp=False):
+def configuration(row,state,peer,private_key,*,android_0896=False,cn_direct=False,alternate_udp=False,
+                  tune_wireguard=False):
     v4=next(str(ipaddress.ip_interface(a).ip) for a in peer['allowed_ips'] if ipaddress.ip_interface(a).version==4)
     v6info=ipv6_info()
     v6=next((str(ipaddress.ip_interface(a).ip) for a in peer['allowed_ips'] if ipaddress.ip_interface(a).version==6 and v6info and ipaddress.ip_interface(a).ip in ipaddress.ip_network(v6info['prefix'])),None)
@@ -148,6 +153,10 @@ def configuration(row,state,peer,private_key,*,android_0896=False,cn_direct=Fals
           'udp':True,'mtu':1280,'persistent-keepalive':25,'remote-dns-resolve':True,
           'dns':tunnel_dns,'allowed-ips':['0.0.0.0/0']+(['::/0'] if v6 else [])}
     if v6:node['ipv6']=v6
+    if tune_wireguard:
+        # The v0.9.5 core's userspace TCP sender defaults to CUBIC. BBR
+        # paces uploads across the tunnel without setting a fixed line rate.
+        node['ip-stack'] = {'mode': 'mips', 'congestion-controller': 'bbr'}
     catalog=endpoint_config.read();keys=state.get('endpoint_public_keys',{})
     if catalog and catalog['backup']['public_ipv4'] is not None and keys.get('backup'):
         user=next(u for u in state['users'] if u['id']==str(row.account_id))
@@ -163,6 +172,10 @@ def configuration(row,state,peer,private_key,*,android_0896=False,cn_direct=Fals
         # Fallback is UDP-only: all probes and requests use WireGuard nodes.
         group={'name':'Proxy UDP','type':'fallback','proxies':[n['name'] for n in nodes],
                'url':'https://1.1.1.1/cdn-cgi/trace','interval':30,'lazy':False,'timeout':5000}
+        if tune_wireguard:
+            # Trigger an early health check on clustered dial failures, without
+            # increasing the regular probe frequency or changing ingress order.
+            group['max-failed-times'] = 2
     else:
         # An explicitly selected alternate port still uses one WireGuard
         # outbound. Concurrent outbounds with the same peer key can roam.
@@ -198,7 +211,7 @@ def configuration(row,state,peer,private_key,*,android_0896=False,cn_direct=Fals
     # JSON is a strict YAML subset accepted by Mihomo and FlClash.
     # A numeric WireGuard endpoint avoids a bootstrap DNS lookup. FlClash owns
     # enabling its OS TUN / kill switch.
-    return {'mixed-port':7890,'allow-lan':False,'bind-address':'127.0.0.1',
+    profile = {'mixed-port':7890,'allow-lan':False,'bind-address':'127.0.0.1',
             'tun':{'enable':True,'stack':'mixed','auto-route':True,'strict-route':True,'auto-detect-interface':True,'dns-hijack':['any:53','tcp://any:53']},
             'mode':'rule','log-level':'warning','ipv6':bool(v6),
             # Bootstrap the named DoH endpoint without system DNS; TLS still
@@ -206,6 +219,11 @@ def configuration(row,state,peer,private_key,*,android_0896=False,cn_direct=Fals
             'hosts':{'dns.google':['8.8.8.8','8.8.4.4']},
             'dns':dns,
             'proxies':nodes,'proxy-groups':[group] if group else [], 'rules':rules}
+    if tune_wireguard:
+        # Race destination addresses inside one tunnel, never separate
+        # WireGuard outbounds sharing a peer key.
+        profile['tcp-concurrent'] = True
+    return profile
 
 
 @require_GET
@@ -324,6 +342,10 @@ def download(request,profile_id,token):
     try:
         state,peer,user=active_state(row,'system:client-api')
         user_agent = tuple(request.headers.get('User-Agent', '').casefold().split())
+        platform = STABLE_USER_AGENTS.get(user_agent)
+        tuning = request.GET.get('tuning')
+        # v0.9.5 protects Android sockets itself. Keep the older DIRECT
+        # exception independent of transport performance preferences.
         android_0896 = (
             user_agent == ANDROID_0896_USER_AGENT
             or request.GET.get('compat') == 'android-0.8.96'
@@ -332,12 +354,17 @@ def download(request,profile_id,token):
             row,state,peer,None if hysteria2 else material(row)['private_key'],android_0896=android_0896,
             cn_direct=request.GET.get('routing') == 'cn-direct',
             alternate_udp=not hysteria2 and request.GET.get('udp') == '8443',
+            tune_wireguard=not hysteria2 and platform is not None and tuning != 'legacy',
         )
         if hysteria2:
             if not relay_allowed(peer, user):
                 return HttpResponse(status=503)
-            data = render_hysteria2(data, **relay[0], password=relay_password(row, relay[1]),
-                                    android_0896=android_0896)
+            adaptive = tuning == 'adaptive'
+            data = render_hysteria2(
+                data, **relay[0], password=relay_password(row, relay[1]), android_0896=android_0896,
+                adaptive_upload=adaptive or (platform == 'android' and tuning != 'legacy'),
+                adaptive_download=adaptive,
+            )
             # The relay denies connections back into its host. Let FlClash
             # refresh this subscription using the same verified HTTPS origin.
             data['hosts'][settings.ADMIN_HOST] = relay[0]['server']

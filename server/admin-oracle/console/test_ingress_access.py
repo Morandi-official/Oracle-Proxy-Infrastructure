@@ -30,6 +30,11 @@ class IngressAccessTests(SimpleTestCase):
    user['ingress']={'access':'backup','preferred':'backup'}
    after=flclash.configuration(row,state,peer,private)
    android=flclash.configuration(row,state,peer,private,android_0896=True,alternate_udp=True)
+   tuned=flclash.configuration(row,state,peer,private,tune_wireguard=True)
+  self.assertEqual(tuned['proxy-groups'],[dict(after['proxy-groups'][0],**{'max-failed-times':2})])
+  self.assertTrue(tuned['tcp-concurrent'])
+  self.assertEqual([p.pop('ip-stack') for p in tuned['proxies']],[{'mode':'mips','congestion-controller':'bbr'}]*2)
+  self.assertEqual(tuned['proxies'],after['proxies'])
   self.assertEqual({node['server'] for node in before['proxies']},{PRIMARY,BACKUP})
   self.assertTrue(all(node['private-key']==private for node in before['proxies']+after['proxies']))
   self.assertEqual(before['proxy-groups'][0]['type'],'fallback');self.assertEqual(after['proxy-groups'][0]['proxies'][0],'备用 IP UDP')

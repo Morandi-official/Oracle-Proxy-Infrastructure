@@ -209,8 +209,9 @@ def configure(private, public, relay_group):
            'FLCLASH_RELAY_KEY': KEY, 'FLCLASH_RELAY_POLICY_SOCKET': POLICY_SOCKET,
            'FLCLASH_RELAY_PUBLIC_IPV4': public}
     atomic(CONFIG / 'relay.env', ''.join(f'{name}={value}\n' for name, value in env.items()).encode(), 0o640, relay_group)
-    # The service can resolve public names without using OCI's link-local resolver.
-    atomic(CONFIG / 'resolv.conf', b'nameserver 1.1.1.1\nnameserver 9.9.9.9\noptions timeout:2 attempts:2\n', 0o644)
+    # outbound.resolve has a two-second deadline shared by both resolvers.
+    # Leave time for the secondary when the primary drops a DNS request.
+    atomic(CONFIG / 'resolv.conf', b'nameserver 1.1.1.1\nnameserver 9.9.9.9\noptions timeout:1 attempts:2\n', 0o644)
     return profile
 
 

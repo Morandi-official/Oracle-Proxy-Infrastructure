@@ -1,0 +1,50 @@
+name: FlClash v0.9.5 issued subscription throughput
+on:
+  workflow_dispatch:
+    inputs:
+      trial:
+        description: Bounded Oracle throughput comparison
+        type: choice
+        options: [issued, compare]
+        default: issued
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flclash-issued-profile-check
+  cancel-in-progress: false
+
+jobs:
+  measure:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: oracle-ops
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: chen08209/Clash.Meta
+          ref: fea29264f541cba170bb8b7dda84697aa1dbcc3b
+          path: stock-core
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.4'
+          cache-dependency-path: stock-core/go.sum
+      - name: Build the pinned FlClash 0.9.5 core with CLI listeners
+        working-directory: stock-core
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = fea29264f541cba170bb8b7dda84697aa1dbcc3b
+          git apply --unidiff-zero "$GITHUB_WORKSPACE/ops/flclash-diagnosis/flclash-0896-headless-listeners.patch"
+          CGO_ENABLED=0 go build -mod=readonly -trimpath -tags with_gvisor -o "$RUNNER_TEMP/core-095" .
+      - name: Check Oracle egress and measure the temporary account
+        env:
+          ADMIN_LOCAL_ACCEPTANCE_USERNAME: ${{ secrets.ORACLE_ADMIN_LOCAL_USERNAME }}
+          ADMIN_LOCAL_ACCEPTANCE_PASSWORD: ${{ secrets.ORACLE_ADMIN_LOCAL_PASSWORD }}
+          TRIAL: ${{ inputs.trial }}
+        run: python3 -B ops/flclash-diagnosis/issued_095.py "$RUNNER_TEMP/core-095"

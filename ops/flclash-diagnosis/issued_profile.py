@@ -179,7 +179,7 @@ def probe_account(admin, account_id, expected_exit, listen_port):
         print("PRODUCTION_FLCLASH_SECONDARY_DOH=PASS", flush=True)
 
 
-def main(run_probe=probe_account, *, quota_bytes=10 * 1024 * 1024):
+def main(run_probe=probe_account, *, quota_bytes=10 * 1024 * 1024, primary_only=False):
     if (os.environ.get("GITHUB_ACTIONS"), os.environ.get("RUNNER_ENVIRONMENT"),
         os.environ.get("GITHUB_REF")) != ("true", "github-hosted", "refs/heads/main"):
         raise RuntimeError("MAIN_DISPOSABLE_CLOUD_REQUIRED")
@@ -190,7 +190,7 @@ def main(run_probe=probe_account, *, quota_bytes=10 * 1024 * 1024):
     if listen_port != 51820:
         raise RuntimeError("PRODUCTION_LISTENER_PORT_UNEXPECTED")
     endpoints = state["ingress_endpoints"]
-    role = "backup" if endpoints.get("backup") else "primary"
+    role = "backup" if not primary_only and endpoints.get("backup") else "primary"
     expected_exit = endpoints[role]
     if ipaddress.ip_address(expected_exit).version != 4:
         raise RuntimeError("PRODUCTION_INGRESS_INVALID")

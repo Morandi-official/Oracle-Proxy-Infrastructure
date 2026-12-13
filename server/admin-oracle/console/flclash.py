@@ -359,12 +359,14 @@ def download(request,profile_id,token):
         if hysteria2:
             if not relay_allowed(peer, user):
                 return HttpResponse(status=503)
-            adaptive = tuning == 'adaptive'
+            pacing = 'balanced' if platform and not android_0896 else 'legacy'
+            if tuning in ('legacy', 'mobile', 'adaptive', 'throughput'):
+                pacing = tuning
+            if android_0896 and pacing == 'throughput':
+                pacing = 'mobile'
             data = render_hysteria2(
-                data, **relay[0], password=relay_password(row, relay[1]), android_0896=android_0896,
-                throughput=tuning == 'throughput' and not android_0896,
-                adaptive_upload=adaptive or (platform == 'android' and tuning not in ('legacy', 'throughput')),
-                adaptive_download=adaptive,
+                data, **relay[0], password=relay_password(row, relay[1]),
+                android_0896=android_0896, pacing=pacing,
             )
             # The relay denies connections back into its host. Let FlClash
             # refresh this subscription using the same verified HTTPS origin.

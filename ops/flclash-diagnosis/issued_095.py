@@ -64,8 +64,11 @@ def profiles(admin, url, identity, expected, port):
         if get("windows") != wg:
             raise RuntimeError("DISTINCT_WIREGUARD_PROFILES")
         yield "WG_BOTH", wg
-        yield "HY2_WINDOWS", fixed
-        yield "HY2_ANDROID", get("android", True)
+        if (fixed != get("android", True)
+                or any(fixed["proxies"][0].get(key) != "59 Mbps" for key in ("up", "down"))):
+            raise RuntimeError("UNEXPECTED_BALANCED_PROFILE")
+        yield "HY2_BALANCED_BOTH", fixed
+        yield "HY2_MOBILE", get("android", True, tuning="mobile")
         fast = get("android", True, tuning="throughput")
         if (fast != get("windows", True, tuning="throughput")
                 or any(fast["proxies"][0].get(key) != "72 Mbps" for key in ("up", "down"))):

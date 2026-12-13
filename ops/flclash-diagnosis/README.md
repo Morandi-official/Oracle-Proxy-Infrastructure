@@ -21,7 +21,7 @@ git -C "$lab/core" checkout --detach FETCH_HEAD
 (cd ops/flclash-relay && go test -race -mod=readonly ./... && python -B -m unittest test_policy)
 ```
 
-测试通过 HTTP 视图签发同一设备的订阅，分别模拟两端默认 User-Agent，使用未经修改的内核执行 `-t` 检查。覆盖普通 WireGuard、指定分流及备用端口、普通 Hysteria2、高速与双向自适应五种组合。检查还覆盖令牌隔离、已限速账号拒绝、设备名额与撤销。使用说明和恢复原策略的方法见[账号管理](../../server/admin-oracle/ACCOUNT_MANAGEMENT.md#flclash-udp-配置)。
+测试通过 HTTP 视图签发同一设备的订阅，分别模拟两端默认 User-Agent，使用未经修改的内核执行 `-t` 检查。覆盖普通 WireGuard、指定分流及备用端口、普通 Hysteria2、高速、移动和双向自适应六种组合。检查还覆盖令牌隔离、已限速账号拒绝、设备名额与撤销。使用说明和恢复原策略的方法见[账号管理](../../server/admin-oracle/ACCOUNT_MANAGEMENT.md#flclash-udp-配置)。
 
 ## 云端回环对照
 
@@ -42,6 +42,20 @@ WireGuard 使用 `windows-stock/origin` 的临时对端和 HTTP 服务，上传 
 高速订阅的上行和下行目标均为 72 Mbps。服务端单流初始接收窗口由 2 MiB 调为 4 MiB，连接初始窗口由 4 MiB 调为 8 MiB，单连接总上限仍为 8 MiB。按上面的方法，在无额外随机丢包的 100 Mbps 对称模拟链路上，往返 270 ms，上传和下载各 16 MiB。两轮高速档的上传中位数为 61.10 Mbps，下载为 61.38 Mbps。仅比较接收窗口时，往返 350 ms，上传中位数从 54.44 提升至 58.79 Mbps。该实验无法预测公网限速或丢包。
 
 在 GitHub Actions 手动运行 `flclash-095-performance.yml`。选择 `issued` 测两端的实际订阅，选择 `compare` 比较候选速率。每次会占用一个独立 WireGuard 地址，撤销设备后地址仍保留。先查看 Oracle 预检的 `FLCLASH_FREE_IPV4`，为零时不要反复运行。测试使用独立临时账号，核对 HTTPS 出口后每方向并发传输六份 4 MiB 数据，按整组墙钟时间计算。只要有一份不完整就标为 INCOMPLETE。此测试使用对应内核的本地代理端口，不包含手机或 Windows 的系统 TUN 栈。
+
+## 普通订阅的速率选择
+
+[Oracle 直连测试](https://github.com/Morandi-official/Oracle-Proxy-Infrastructure/actions/runs/49097937303)从服务器到伦敦 Clouvider 测到下载 53.17、上传 58.24 Mbps。为比较接近这一量级的链路，在 60 Mbps 对称限速、180 ms RTT、无额外随机丢包的回环环境下，使用上述 16 MiB 负载，每档两轮。下表为中位数，不能推定 Oracle 有固定 60 Mbps 上限。
+
+| 配置 | 下行 Mbps | 上行 Mbps | 上传期间小请求 ms |
+| --- | ---: | ---: | ---: |
+| 原 Android 自适应上传 | 49.82 | 37.50 | 200 |
+| 原 Windows 上传 72、下载 62 | 49.77 | 48.27 | 264 |
+| 双向 57 | 51.15 | 51.29 | 189 |
+| 双向 59 | 52.67 | 52.87 | 196 |
+| 双向 72 | 50.25 | 49.85 | 265 |
+
+两端普通订阅采用 59 Mbps。更快的网络可以比较高速档。55 Mbps 及以下的瓶颈、共享出口、协议开销与重传都可能使有效吞吐低于 50 Mbps。
 
 ## 发布范围
 

@@ -1,14 +1,14 @@
 {
   "before": {
-    "console/flclash.py": "a38d464906ff9de10d1800eab0ad70e07672f882d5bc41aecd899a3cf87335a1",
-    "console/flclash_hysteria2.py": "a57a2bc3d2e6640d8db88dbaf8ae0d510898f926a9fb7df291a12837c50b1ac6",
-    "static/console/app.js": "7c8bd7cc25e222a6e9aaf85c627576e5301cdf98c30544144becab5073eef509",
-    "templates/dashboard.html": "3f1d119e5486a8aee3d8e09541ec110102d3b8102ae0367beb5e5d5cfa852961"
-  },
-  "after": {
     "console/flclash.py": "08b318b077da70d1fbdb5e9105faf4e3e14e3861e58f9562d4bd03f5255d0125",
     "console/flclash_hysteria2.py": "141d5a99ced89f1ed6946360f3375e1a2e708ce3e2ff17aaf82999e91fb5dbe2",
     "static/console/app.js": "df6ab2a1447bf7986c7bcff9e41acb29b7f8b933a883a34c45c945147031a6da",
     "templates/dashboard.html": "fc4b617de2c0a34f8fcb4a15504a7ddd312241cd37de7f088abb5747ca686bdc"
+  },
+  "after": {
+    "console/flclash.py": "76734824921d70152df7b313ada1dcb2f99cf767ef228c4413ed64ba35ea2668",
+    "console/flclash_hysteria2.py": "c7d501b49cc556fa13eb53b59ff89e10cdbd0a8b64a52e6b42fcc841ae700f7c",
+    "static/console/app.js": "53b75a1b735d7feb51655d35f0ab291b271df4c28b3698c978388494e9dca25c",
+    "templates/dashboard.html": "3c0495b086445e4b5b75c97ebbce4430229c7aa61f7c8376d5203c2e6560ee65"
   }
 }

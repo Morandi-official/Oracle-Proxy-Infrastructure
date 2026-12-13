@@ -159,7 +159,7 @@ def stock_client(binary, root, relay_port, secret, pin, *, upload_rate=None):
         'mixed-port': port, 'allow-lan': False, 'bind-address': '127.0.0.1', 'mode': 'rule',
         'log-level': 'warning', 'ipv6': False, 'tun': {'enable': False},
         'rules': ['MATCH,Proxy UDP'], 'proxies': [],
-    }, server='127.0.0.1', port=relay_port, sni=CERT_NAME, password=secret, fingerprint=pin, throughput=True)
+    }, server='127.0.0.1', port=relay_port, sni=CERT_NAME, password=secret, fingerprint=pin, pacing='throughput')
     if upload_rate == 0:
         profile['proxies'][0].pop('up', None)
     elif upload_rate is not None:

@@ -16,7 +16,7 @@ def _carrier_rule(server, port):
 
 
 def render_hysteria2(base, *, server, port, sni, password, android_0896=False, fingerprint=None,
-                     adaptive_upload=False, adaptive_download=False, throughput=False):
+                     pacing="legacy"):
     """Use the stock DNS/TUN settings with one directly reached Hysteria2 node.
 
     Supply the DNS SAN on a publicly trusted certificate for normal CA and
@@ -48,12 +48,19 @@ def render_hysteria2(base, *, server, port, sni, password, android_0896=False, f
         'password': password,
         'skip-cert-verify': False,
     }
-    # A missing rate selects BBR in that direction. Keep the measured pacing
-    # targets on stable links. These are not account limits or quota checks.
-    if not adaptive_download:
-        node['down'] = '72 Mbps' if throughput else '62 Mbps'
-    if not (android_0896 or adaptive_upload):
-        node['up'] = '72 Mbps'
+    # Missing direction selects BBR. Keep the legacy targets for generic
+    # clients. A 59 Mbps target leaves room for the carrier on a 60 Mbps path.
+    targets = {
+        'legacy': (72, 62), 'mobile': (None, 62), 'adaptive': (None, None),
+        'balanced': (59, 59), 'throughput': (72, 72),
+    }
+    if pacing not in targets:
+        raise ValueError('INVALID_HYSTERIA2_PACING')
+    up, down = targets[pacing]
+    if down:
+        node['down'] = f'{down} Mbps'
+    if up and not android_0896:
+        node['up'] = f'{up} Mbps'
     if fingerprint is not None:
         if not isinstance(fingerprint, str):
             raise ValueError('INVALID_HYSTERIA2_FINGERPRINT')

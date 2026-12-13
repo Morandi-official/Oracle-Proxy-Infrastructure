@@ -222,7 +222,7 @@ el('flclash-user').addEventListener('change',updateFlClashCapacity);
 async function profileLink(profile,action='link'){return (await api('/api/flclash/'+profile.id,{action})).url;}
 function addHysteria2Actions(actions,profile){
  for(const [tuning,label,message] of [
-  ['', '复制 Hysteria2 订阅', '已复制 Hysteria2 订阅。FlClash 0.9.5 安卓端默认自适应上传，Windows 端默认固定速率。'],
+  ['', '复制 Hysteria2 订阅', '已复制 Hysteria2 订阅。FlClash 0.9.5 安卓和 Windows 默认上下行目标均为 59 Mbps，实际速度取决于线路。'],
   ['throughput', '复制 Hysteria2 高速订阅', '已复制高速订阅。适用于稳定宽带，实际速度取决于线路。满载卡顿时可换双向自适应。'],
   ['adaptive', '复制 Hysteria2 双向自适应订阅', '已复制双向自适应订阅。适用于带宽波动或丢包较多的网络。'],
  ]){

@@ -47,7 +47,8 @@ class FlClashTests(TestCase):
    for platform in ('android','windows'):
     headers={'User-Agent':f'FlClash/v0.9.5 clash-verge Platform/{platform}'}
     variants={'wireguard':wireguard,'split':wireguard+'?routing=cn-direct&udp=8443',
-              'hysteria2':relay,'adaptive':relay+'&tuning=adaptive','throughput':relay+'&tuning=throughput'}
+              'hysteria2':relay,'adaptive':relay+'&tuning=adaptive','throughput':relay+'&tuning=throughput',
+              'mobile':relay+'&tuning=mobile'}
     for mode,url in variants.items():
      with self.subTest(platform=platform,mode=mode),tempfile.TemporaryDirectory() as folder:
       response=Client().get(url,secure=True,headers=headers)
@@ -188,9 +189,11 @@ class FlClashTests(TestCase):
     self.assertEqual(current['rules'],[f'DOMAIN,{flclash.settings.ADMIN_HOST},DIRECT','MATCH,Proxy UDP'])
     self.assertNotIn('tcp-concurrent',current)
     self.assertEqual(fixed['proxies'][0].pop('up'),'72 Mbps')
-    if platform=='windows':self.assertEqual(current['proxies'][0].pop('up'),'72 Mbps')
+    self.assertEqual(fetch('&tuning=mobile'),fixed)
+    self.assertEqual(current['proxies'][0].pop('up'),'59 Mbps')
+    self.assertEqual(current['proxies'][0].pop('down'),'59 Mbps')
+    self.assertEqual(fixed['proxies'][0].pop('down'),'62 Mbps')
     self.assertEqual(current,fixed)
-    self.assertEqual(current['proxies'][0].pop('down'),'62 Mbps')
     self.assertEqual(adaptive,current)
    self.assertEqual(self.engine.device_count(self.user['id']),1)
    self.engine.db.execute('INSERT INTO user_rates VALUES (?,?,?,?)',(self.user['id'],1,10000000,None))

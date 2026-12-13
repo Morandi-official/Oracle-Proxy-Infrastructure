@@ -424,6 +424,11 @@ def main(args):
         else:
             status = 'OCCUPIED' if socket_rows() else 'AVAILABLE'
         print('FLCLASH_RELAY_INSPECT=' + status, flush=True)
+        # Issuing an independent test subscription needs an unused peer address.
+        spec = importlib.util.spec_from_file_location('capacity', Path(__file__).with_name('flclash_private_relay_lab.py'))
+        capacity = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(capacity)
+        print('FLCLASH_FREE_IPV4=' + str(capacity.inspect_capacity()['free_ipv4']), flush=True)
     elif action == 'apply':
         def interrupted(_signum, _frame):
             raise InterruptedError('FLCLASH_RELAY_INSTALL_INTERRUPTED')

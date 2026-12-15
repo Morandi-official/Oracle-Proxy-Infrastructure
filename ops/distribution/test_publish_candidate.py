@@ -1,20 +1,56 @@
 import copy
+import json
+import subprocess
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
-from publish_candidate import REPO, TAG, read_archive, validate_run, validate_path_run, validate_manifest, validate_dotnet_runtime
+from publish_candidate import (PRODUCT, REPO, TAG, manifest_changed, read_archive, validate_run,
+                               validate_path_run, validate_manifest, validate_dotnet_runtime)
 
 
 class PublicationBoundaries(unittest.TestCase):
+    def test_only_changes_to_the_active_manifest_start_publication(self):
+        # Use temporary Git trees so the path filter is exercised without
+        # requiring a full repository history or any commits.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest = root / 'ops/distribution/candidate.json'
+            manifest.parent.mkdir(parents=True)
+
+            def git(*args):
+                return subprocess.check_output(['git', *args], cwd=root, text=True).strip()
+
+            def tree():
+                git('add', '.')
+                return git('write-tree')
+
+            git('init', '--quiet')
+            before = tree()
+            manifest.write_text('{}')
+            added = tree()
+            self.assertTrue(manifest_changed(before, added, manifest))
+            manifest.with_name('flclash_live_probe.py').write_text('# probe')
+            self.assertFalse(manifest_changed(added, tree(), manifest))
+            manifest.write_text('{"new": true}')
+            updated = tree()
+            self.assertTrue(manifest_changed(added, updated, manifest))
+            self.assertFalse(manifest_changed(updated, before, manifest))
+            self.assertFalse(manifest_changed('0' * 40, updated, manifest))
+            with self.assertRaises(ValueError):
+                manifest_changed('HEAD', updated, manifest)
+
     def runtime_metadata(self):
-        return {'dotnet_sdk': '10.0.403', 'dotnet_runtime': {
+        sdk = json.loads((PRODUCT / 'global.json').read_text())['sdk']['version']
+        runtime = ET.parse(PRODUCT / 'Directory.Build.props').findtext('.//RuntimeFrameworkVersion')
+        return {'dotnet_sdk': sdk, 'dotnet_runtime': {
             'target_framework': 'net10.0', 'deployment': 'self-contained',
-            'version': '10.0.14', 'runtimeconfig_sha256': 'a'*64,
+            'version': runtime, 'runtimeconfig_sha256': 'a'*64,
             'included_frameworks': [
-                {'name': 'Microsoft.NETCore.App', 'version': '10.0.14'},
-                {'name': 'Microsoft.WindowsDesktop.App', 'version': '10.0.14'}]}}
+                {'name': 'Microsoft.NETCore.App', 'version': runtime},
+                {'name': 'Microsoft.WindowsDesktop.App', 'version': runtime}]}}
 
     def test_runtime_metadata_requires_actual_exact_sdk_and_runtime(self):
         metadata = self.runtime_metadata()
@@ -22,7 +58,7 @@ class PublicationBoundaries(unittest.TestCase):
         reversed_frameworks = copy.deepcopy(metadata)
         reversed_frameworks['dotnet_runtime']['included_frameworks'].reverse()
         validate_dotnet_runtime(reversed_frameworks)
-        for sdk in (None, '8.0.426', '10.0.402', '10.0.404', '10.0.403-preview.1'):
+        for sdk in (None, '8.0.426', '10.0.403', '10.0.404', '10.0.999', '10.0.405-preview.1'):
             candidate = copy.deepcopy(metadata); candidate['dotnet_sdk'] = sdk
             with self.subTest(sdk=sdk), self.assertRaises(ValueError):
                 validate_dotnet_runtime(candidate)
@@ -31,7 +67,8 @@ class PublicationBoundaries(unittest.TestCase):
             with self.subTest(runtime=runtime), self.assertRaises(ValueError):
                 validate_dotnet_runtime(candidate)
         for field, value in [('target_framework', 'net8.0'), ('deployment', 'framework-dependent'),
-                             ('version', '8.0.32'), ('version', '10.0.13'), ('version', '10.0.15'),
+                             ('version', '8.0.32'), ('version', '10.0.14'), ('version', '10.0.15'),
+                             ('version', '10.0.999'),
                              ('runtimeconfig_sha256', 'A'*64), ('runtimeconfig_sha256', 'a'*63),
                              ('runtimeconfig_sha256', None)]:
             candidate = copy.deepcopy(metadata); candidate['dotnet_runtime'][field] = value
@@ -44,12 +81,13 @@ class PublicationBoundaries(unittest.TestCase):
     def test_runtime_metadata_rejects_missing_duplicate_wrong_or_shared_frameworks(self):
         valid = self.runtime_metadata()
         frameworks = valid['dotnet_runtime']['included_frameworks']
+        runtime = valid['dotnet_runtime']['version']
         variants = [None, {}, [], frameworks[:1], frameworks*2, [frameworks[0], frameworks[0]],
-                    [frameworks[0], {'name': 'Microsoft.AspNetCore.App', 'version': '10.0.14'}],
+                    [frameworks[0], {'name': 'Microsoft.AspNetCore.App', 'version': runtime}],
                     [frameworks[0], {'name': 'Microsoft.WindowsDesktop.App', 'version': '10.0.13'}],
-                    [frameworks[0], {'name': 'Microsoft.WindowsDesktop.App', 'version': '10.0.14', 'rollForward': 'LatestPatch'}],
-                    [frameworks[0], 'Microsoft.WindowsDesktop.App/10.0.14'],
-                    [frameworks[0], {'name': ['Microsoft.WindowsDesktop.App'], 'version': '10.0.14'}]]
+                    [frameworks[0], {'name': 'Microsoft.WindowsDesktop.App', 'version': runtime, 'rollForward': 'LatestPatch'}],
+                    [frameworks[0], 'Microsoft.WindowsDesktop.App/' + runtime],
+                    [frameworks[0], {'name': ['Microsoft.WindowsDesktop.App'], 'version': runtime}]]
         for value in variants:
             candidate = copy.deepcopy(valid); candidate['dotnet_runtime']['included_frameworks'] = value
             with self.subTest(frameworks=value), self.assertRaises(ValueError):

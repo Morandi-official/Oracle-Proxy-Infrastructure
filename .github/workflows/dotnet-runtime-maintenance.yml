@@ -25,8 +25,11 @@ jobs:
         run: python clients/windows/product/ci/dotnet-runtime-policy.py check
       - name: Verify update boundaries and actual self-contained metadata rejection
         run: python -m unittest discover -s clients/windows/product/ci -p test_dotnet_runtime_policy.py -v
-      - name: Detect supported LTS patch releases without changing production
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+      - name: Check weekly for security updates and report routine patches
+        if: github.event_name == 'schedule'
+        run: python clients/windows/product/ci/dotnet-runtime-policy.py check-updates --scheduled
+      - name: Require current LTS patches on manual verification
+        if: github.event_name == 'workflow_dispatch'
         run: python clients/windows/product/ci/dotnet-runtime-policy.py check-updates
       - name: Explain maintenance result
         if: always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
@@ -34,7 +37,9 @@ jobs:
           cat >> "$GITHUB_STEP_SUMMARY" <<'EOF'
           This weekly check only reads Microsoft's .NET 10 LTS release metadata.
           It uses no VPN test account, Oracle deployment credential, or write permission.
-          A newer stable patch or LTS support ending within 180 days fails the check.
+          Weekly checks warn on confirmed non-security updates. Manual checks require current pins.
+          Missing security fixes, uncertain patch history, invalid metadata and less than
+          181 days of remaining LTS support fail the check.
           Refresh pins with `python clients/windows/product/ci/dotnet-runtime-policy.py refresh`,
           then submit a normal PR and run Windows acceptance before issuing new ZIP/EXE packages.
           Installed self-contained applications receive runtime fixes through those new packages;

@@ -13,21 +13,20 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      candidate: ${{ steps.manifest.outputs.present }}
+      candidate: ${{ steps.manifest.outputs.changed }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - run: python3 -m unittest discover -s ops/distribution -p 'test_*.py' -v
-      - id: manifest
-        run: |
-          if [[ -f ops/distribution/windows-wireguard-0.2.2.json ]]; then
-            echo 'present=true' >> "$GITHUB_OUTPUT"
-          else
-            echo 'present=false' >> "$GITHUB_OUTPUT"
-          fi
+      - name: Check whether this change introduces or updates the pinned release manifest
+        id: manifest
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: python3 ops/distribution/publish_candidate.py --manifest-change >> "$GITHUB_OUTPUT"
       - run: python3 ops/distribution/publish_candidate.py --check
-        if: steps.manifest.outputs.present == 'true'
+        if: steps.manifest.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
   publish:

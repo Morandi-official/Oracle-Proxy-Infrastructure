@@ -101,6 +101,50 @@ class RuntimePolicyTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     policy.latest(dict(self.metadata, **update), self.current, date(2026, 10, 27))
 
+    def check_update(self, metadata, *flags):
+        argv = ['dotnet-runtime-policy.py', 'check-updates', *flags]
+        with mock.patch.object(policy.sys, 'argv', argv), \
+                mock.patch.object(policy, 'fetch_metadata', return_value=metadata), \
+                mock.patch.object(policy, 'check_source', return_value=self.current), \
+                mock.patch('builtins.print') as output:
+            status = policy.main()
+        return status, output.call_args.args[0]
+
+    def test_only_scheduled_non_security_updates_are_advisory(self):
+        metadata = dict(self.metadata, **{'latest-release-security': False, 'eol-date': '2099-01-01'})
+        release = metadata['releases'][0]
+        release['security'] = False
+        status, message = self.check_update(metadata, '--scheduled')
+        self.assertEqual(status, 0)
+        self.assertIn('::warning', message)
+        self.assertIn('10.0.15', message)
+        self.assertEqual(self.check_update(metadata)[0], 1)
+        for flag, fields in [(True, {}), (None, {}), (False, {'security': True}),
+                             (False, {'security': None}), (False, {'cve-list': [{}]})]:
+            candidate = dict(metadata, **{'latest-release-security': flag,
+                                          'releases': [dict(release, **fields)]})
+            with self.subTest(flag=flag, fields=fields):
+                status, message = self.check_update(candidate, '--scheduled')
+                self.assertEqual(status, 1)
+                self.assertIn('::error', message)
+        with self.assertRaisesRegex(ValueError, 'SUPPORT_ENDS'):
+            self.check_update(dict(metadata, **{'eol-date': '2001-01-01'}), '--scheduled')
+
+    def test_routine_release_cannot_hide_skipped_security_fix_or_missing_history(self):
+        release = dict(self.metadata['releases'][0], security=False)
+        target = {'runtime': '10.0.15', 'sdk': '10.0.404'}
+        current = {'runtime': '10.0.13', 'sdk': '10.0.402'}
+        metadata = {'latest-release-security': False, 'releases': [release]}
+        self.assertFalse(policy.ordinary_update(metadata, current, target))
+        skipped = {'runtime': {'version': '10.0.14'}, 'security': True}
+        metadata['releases'].append(skipped)
+        self.assertFalse(policy.ordinary_update(metadata, current, target))
+        skipped['security'] = False
+        self.assertTrue(policy.ordinary_update(metadata, current, target))
+        release['security'] = True
+        sdk_only = dict(current, runtime='10.0.15')
+        self.assertFalse(policy.ordinary_update(metadata, sdk_only, target))
+
     def test_refresh_changes_only_two_authorities_and_requires_reviewed_new_build(self):
         before = {p.relative_to(self.product).as_posix(): p.read_bytes() for p in self.product.rglob('*') if p.is_file()}
         target, _ = policy.latest(self.metadata, self.current, date(2026, 10, 27))

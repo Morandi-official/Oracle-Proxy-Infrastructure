@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
@@ -17,6 +18,19 @@ REPO = 'Morandi-official/Oracle-Proxy-Infrastructure'
 VERSION = '0.2.2'
 TAG = 'wireguard-windows-v' + VERSION
 MANIFEST = Path(__file__).with_name('windows-wireguard-' + VERSION + '.json')
+PRODUCT = Path(__file__).resolve().parents[2] / 'clients/windows/product'
+
+
+def manifest_changed(before, after, manifest=MANIFEST):
+    """Compare the entire push or PR, including multi-commit changes."""
+    if not all(re.fullmatch(r'[a-f0-9]{40}', sha) for sha in (before, after)):
+        raise ValueError('EXACT_MANIFEST_COMPARISON_COMMITS_REQUIRED')
+    if before == '0' * 40:
+        return False  # A new branch has no trusted base for publication.
+    changed = subprocess.check_output(
+        ['git', 'diff', '--name-only', '--relative', '--diff-filter=AM', '--no-renames',
+         before, after, '--', manifest.name], cwd=manifest.parent, text=True)
+    return changed.strip() == manifest.name
 
 
 def gh(*args, output=None):
@@ -64,6 +78,26 @@ def validate_path_run(run, manifest):
         raise ValueError('ACCEPTED_MAIN_NATIVE_PATH_PROTECTION_WORKFLOW_REQUIRED')
 
 
+def release_pins():
+    # Read only data from the checked-out repository. Never take expected
+    # versions or execute version-checking code from a downloaded artifact.
+    sdk = json.loads((PRODUCT / 'global.json').read_text(encoding='utf-8'))['sdk']
+    props = ET.parse(PRODUCT / 'Directory.Build.props').getroot()
+    pins = {}
+    for name in ('RuntimeFrameworkVersion', 'OracleDotNetPackageVersion', 'TargetLatestRuntimePatch'):
+        values = list(props.iter(name))
+        if len(values) != 1 or values[0].attrib:
+            raise ValueError('UNCONDITIONAL_RELEASE_RUNTIME_PINS_REQUIRED')
+        pins[name] = values[0].text
+    runtime = pins['RuntimeFrameworkVersion']
+    if (sdk.get('rollForward') != 'disable' or sdk.get('allowPrerelease') is not False or
+            not re.fullmatch(r'10\.0\.[0-9]{3}', sdk.get('version') or '') or
+            not re.fullmatch(r'10\.0\.[0-9]+', runtime or '') or
+            pins['OracleDotNetPackageVersion'] != runtime or pins['TargetLatestRuntimePatch'] != 'false'):
+        raise ValueError('EXACT_STABLE_DOTNET_RELEASE_PINS_REQUIRED')
+    return sdk['version'], runtime
+
+
 def validate_dotnet_runtime(metadata):
     """Require the actual published self-contained runtime attestation.
 
@@ -71,14 +105,15 @@ def validate_dotnet_runtime(metadata):
     config after exact SDK verification. The outer accepted-artifact digest binds
     it to the tested payload; a requested TargetFramework alone is not evidence.
     """
+    expected_sdk, expected_runtime = release_pins()
     runtime = metadata.get('dotnet_runtime')
     expected_keys = {'target_framework', 'deployment', 'version',
                      'included_frameworks', 'runtimeconfig_sha256'}
-    if (metadata.get('dotnet_sdk') != '10.0.403' or
+    if (metadata.get('dotnet_sdk') != expected_sdk or
             not isinstance(runtime, dict) or set(runtime) != expected_keys or
             runtime.get('target_framework') != 'net10.0' or
             runtime.get('deployment') != 'self-contained' or
-            runtime.get('version') != '10.0.14' or
+            runtime.get('version') != expected_runtime or
             not isinstance(runtime.get('runtimeconfig_sha256'), str) or
             not re.fullmatch(r'[a-f0-9]{64}', runtime['runtimeconfig_sha256'])):
         raise ValueError('ACCEPTED_RC22_DOTNET_RUNTIME_METADATA_REQUIRED')
@@ -86,7 +121,7 @@ def validate_dotnet_runtime(metadata):
     if (not isinstance(frameworks, list) or len(frameworks) != 2 or
             any(not isinstance(item, dict) or set(item) != {'name', 'version'} or
                 not isinstance(item.get('name'), str) or
-                item.get('version') != '10.0.14' for item in frameworks) or
+                item.get('version') != expected_runtime for item in frameworks) or
             {item.get('name') for item in frameworks} !=
             {'Microsoft.NETCore.App', 'Microsoft.WindowsDesktop.App'}):
         raise ValueError('EXACT_SELF_CONTAINED_CORE_AND_DESKTOP_RUNTIME_REQUIRED')
@@ -116,6 +151,10 @@ def read_archive(archive, output, expected_prefix):
 
 
 def main():
+    if sys.argv[1:] == ['--manifest-change']:
+        changed = manifest_changed(os.environ['BASE_SHA'], os.environ['GITHUB_SHA'])
+        print('changed=' + str(changed).lower())
+        return
     if sys.argv[1:] not in (['--check'],['--publish']): raise ValueError('INVALID_ARGUMENTS')
     manifest=json.loads(MANIFEST.read_text())
     validate_manifest(manifest)

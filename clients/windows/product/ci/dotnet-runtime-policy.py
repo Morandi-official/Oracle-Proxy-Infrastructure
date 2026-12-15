@@ -127,6 +127,37 @@ def latest(metadata, current, today=None):
     return result, support_end.isoformat()
 
 
+def ordinary_update(metadata, current, target):
+    """Only relax a scheduled check for explicitly non-security releases.
+
+    The latest release may supersede a security fix the client still needs.
+    Missing classifications or gaps in the intervening patch history require
+    review, just like a security release.
+    """
+    if metadata.get('latest-release-security') is not False:
+        return False
+    first = version(current['runtime'], 'runtime')
+    last = version(target['runtime'], 'runtime')
+    seen = set()
+    for release in metadata['releases']:
+        runtime = release.get('runtime', {}).get('version')
+        if not isinstance(runtime, str) or not re.fullmatch(r'10\.0\.[0-9]+', runtime):
+            continue  # Older previews in the LTS release history.
+        patch = version(runtime, 'runtime')
+        if not first <= patch <= last:
+            continue
+        if patch == first:
+            sdks = [release.get('sdk', {})] + release.get('sdks', [])
+            if not any(version(sdk.get('version'), 'sdk') > version(current['sdk'], 'sdk')
+                       for sdk in sdks):
+                continue
+        else:
+            seen.add(patch)
+        if release.get('security') is not False or release.get('cve-list'):
+            return False
+    return len(seen) == last[-1] - first[-1]
+
+
 def refresh(product, target):
     # Validate every replacement before writing either authority. No package,
     # workflow, major version, execution hook or other file can come from metadata.
@@ -165,12 +196,17 @@ def fetch_metadata():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('operation', choices=['check', 'check-published', 'check-updates', 'refresh'])
+    parser.add_argument('--scheduled', action='store_true',
+                        help='Warn on routine non-security updates during the weekly check')
     args = parser.parse_args()
+    if args.scheduled and args.operation != 'check-updates':
+        parser.error('--scheduled only applies to check-updates')
     current = check_published() if args.operation == 'check-published' else check_source()
     if args.operation in ('check', 'check-published'):
         print('DOTNET_LTS_POLICY='+json.dumps(current, sort_keys=True))
         return 0
-    target, end = latest(fetch_metadata(), current)
+    metadata = fetch_metadata()
+    target, end = latest(metadata, current)
     print('DOTNET_LTS_CURRENT='+json.dumps(current, sort_keys=True))
     print('DOTNET_LTS_LATEST='+json.dumps(target, sort_keys=True))
     print('DOTNET_LTS_SUPPORT_END='+end)
@@ -181,8 +217,14 @@ def main():
         refresh(PRODUCT, target)
         print('DOTNET_LTS_PINS_REFRESHED=REVIEW_AND_WINDOWS_ACCEPTANCE_REQUIRED')
         return 0
-    print('::error title=.NET LTS patch available::New SDK/runtime pins require a reviewed build and new portable/setup release. Run python clients/windows/product/ci/dotnet-runtime-policy.py refresh; no installed client was changed.')
-    return 1
+    ordinary = ordinary_update(metadata, current, target)
+    advisory = args.scheduled and ordinary
+    level = 'warning' if advisory else 'error'
+    reason = 'routine update' if ordinary else 'security update or incomplete security metadata'
+    print(f'::{level} title=.NET LTS {reason}::SDK {target["sdk"]} and runtime {target["runtime"]} '
+          'require review. Run python clients/windows/product/ci/dotnet-runtime-policy.py refresh '
+          'and verify a new Windows build before release.')
+    return 0 if advisory else 1
 
 
 if __name__ == '__main__':

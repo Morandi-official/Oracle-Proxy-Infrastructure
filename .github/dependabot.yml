@@ -32,6 +32,11 @@ updates:
       time: "09:00"
       timezone: Asia/Shanghai
     open-pull-requests-limit: 1
+    # ServiceController shares the exact runtime version in Directory.Build.props.
+    # A separate major-version bump cannot be installed with the shipped .NET 10 runtime.
+    ignore:
+      - dependency-name: System.ServiceProcess.ServiceController
+        update-types: ["version-update:semver-major"]
     groups:
       compatible-desktop:
         patterns: ["*"]

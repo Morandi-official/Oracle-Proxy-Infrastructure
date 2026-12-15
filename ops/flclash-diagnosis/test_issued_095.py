@@ -30,9 +30,10 @@ def fixture():
 
 
 class Issued095Test(unittest.TestCase):
-    def test_one_auto_link_both_platforms_check_exit_and_revoke_even_on_partial_transfer(self):
+    def test_one_auto_link_both_platforms_check_exit_without_churn_on_partial_transfer(self):
         admin = Mock()
-        admin.api.side_effect = [{"profile": {"id": PROFILE}}, {"url": AUTO}, {"deleted": True}]
+        admin._ci_profile_id = PROFILE
+        admin.api.side_effect = [{"url": AUTO}]
         with (patch.dict(os.environ, TRIAL="issued"), patch.object(sys, "argv", ["probe", "core"]),
               patch.object(probe, "download_profile", side_effect=[fixture(), fixture()]) as download,
               patch.object(probe, "public_address", return_value="192.0.2.2"),
@@ -40,11 +41,9 @@ class Issued095Test(unittest.TestCase):
               patch.object(probe, "verify_exit", side_effect=["192.0.2.3", EXIT]) as verify,
               patch.object(probe, "wave", side_effect=["12", "34", "56", "INCOMPLETE"]) as wave,
               patch("builtins.print"), self.assertRaisesRegex(RuntimeError, "PARTIAL_TRANSFERS")):
-            probe.measure(admin, "account", EXIT, 51820)
+            probe.measure(admin, PROFILE, EXIT, 51820)
         self.assertEqual(admin.api.call_args_list, [
-            call("/api/flclash/create", {"user_id": "account"}, expected=201),
             call("/api/flclash/" + PROFILE, {"action": "auto-link"}),
-            call("/api/flclash/" + PROFILE, {"action": "revoke"}),
         ])
         self.assertEqual(download.call_args_list, [
             call(LINK, PROFILE, options={"transport": "auto"},
@@ -60,18 +59,19 @@ class Issued095Test(unittest.TestCase):
 
     def test_live_acceptance_checks_both_transports_windows_tun_and_secondary_dns(self):
         admin = Mock()
-        admin.api.side_effect = [{"profile": {"id": PROFILE}}, {"url": AUTO},
-                                 {"profiles": [{"id": PROFILE, "last_used_at": 1}]}, {"deleted": True}]
+        admin._ci_profile_id = PROFILE
+        admin.api.side_effect = [{"url": AUTO},
+                                 {"profiles": [{"id": PROFILE, "last_used_at": 1}]}]
         with (patch.dict(os.environ, TRIAL="verify", TEST_FLCLASH_WINDOWS_TUN="1"),
               patch.object(sys, "argv", ["probe", "core"]),
               patch.object(probe, "download_profile", side_effect=[fixture(), fixture()]),
               patch.object(probe, "probe", return_value=True) as check,
               patch.object(probe, "probe_tun", return_value=True) as tun, patch("builtins.print")):
-            probe.verify_profile(admin, "account", EXIT, 51820)
+            probe.verify_profile(admin, PROFILE, EXIT, 51820)
         self.assertEqual([c.kwargs["scenario"] for c in check.call_args_list],
                          ["AUTO_BOTH", "HY2_ONLY", "WG_ONLY", "DOH_SECONDARY"])
         self.assertEqual(len(tun.call_args.args[1]["proxies"]), 2)
-        self.assertEqual(admin.api.call_args, call("/api/flclash/" + PROFILE, {"action": "revoke"}))
+        self.assertEqual(admin.api.call_args, call("/api/flclash"))
 
     def test_comparison_isolates_transports_locally(self):
         with (patch.dict(os.environ, TRIAL="compare"),

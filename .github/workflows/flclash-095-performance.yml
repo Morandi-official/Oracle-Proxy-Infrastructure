@@ -1,5 +1,19 @@
 name: FlClash v0.9.5 issued subscription throughput
 on:
+  workflow_call:
+    inputs:
+      trial:
+        type: string
+        default: issued
+    secrets:
+      ORACLE_CI_OPS_KEY:
+        required: false
+      ORACLE_CI_KNOWN_HOSTS:
+        required: false
+      ORACLE_ADMIN_LOCAL_USERNAME:
+        required: false
+      ORACLE_ADMIN_LOCAL_PASSWORD:
+        required: false
   workflow_dispatch:
     inputs:
       trial:
@@ -23,11 +37,11 @@ jobs:
       ORACLE_CI_OPS_KEY: ${{ secrets.ORACLE_CI_OPS_KEY }}
       ORACLE_CI_KNOWN_HOSTS: ${{ secrets.ORACLE_CI_KNOWN_HOSTS }}
     with:
-      needed_addresses: 1
+      needed_addresses: 0
 
   measure:
     needs: capacity
-    if: github.ref == 'refs/heads/main' && needs.capacity.outputs.can_enroll == 'true'
+    if: github.ref == 'refs/heads/main' && needs.capacity.result == 'success' && (inputs.trial == 'issued' || inputs.trial == 'compare')
     runs-on: ubuntu-24.04
     environment:
       name: oracle-ops
@@ -54,7 +68,7 @@ jobs:
           test "$(git rev-parse HEAD)" = fea29264f541cba170bb8b7dda84697aa1dbcc3b
           git apply --unidiff-zero "$GITHUB_WORKSPACE/ops/flclash-diagnosis/flclash-0896-headless-listeners.patch"
           CGO_ENABLED=0 go build -mod=readonly -trimpath -tags with_gvisor -o "$RUNNER_TEMP/core-095" .
-      - name: Check Oracle egress and measure the temporary account
+      - name: Check Oracle egress and measure the fixed test subscription
         env:
           ADMIN_LOCAL_ACCEPTANCE_USERNAME: ${{ secrets.ORACLE_ADMIN_LOCAL_USERNAME }}
           ADMIN_LOCAL_ACCEPTANCE_PASSWORD: ${{ secrets.ORACLE_ADMIN_LOCAL_PASSWORD }}

@@ -1,4 +1,4 @@
-"""Bounded HTTPS goodput through real temporary FlClash v0.9.5 subscriptions."""
+"""Bounded HTTPS goodput through real fixed test FlClash v0.9.5 subscriptions."""
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import os
@@ -9,7 +9,8 @@ import time
 from urllib.parse import urlsplit
 
 from giant import public_address
-from issued_profile import BASE, download_profile, issued_profile, main, probe, probe_tun
+from issued_profile import BASE, download_profile, probe, probe_tun
+from test_account import issued_profile, main
 from throughput import DIRECT, HOST, PROXY, running_core, transfer, verify_exit
 
 
@@ -35,7 +36,7 @@ def validate_automatic(profile, expected, port):
             or profile["allow-lan"] is not False or profile["bind-address"] != "127.0.0.1"
             or profile["mixed-port"] != 7890 or profile["tun"]["enable"] is not True):
         raise RuntimeError("UNEXPECTED_AUTOMATIC_ROUTING")
-    # The disposable account is unrestricted and uses the single public ingress.
+    # The dedicated test account is not rate-limited and uses the single public ingress.
     # A WireGuard-only response is safe for users but cannot verify this relay.
     if len(profile["proxies"]) != 2:
         raise RuntimeError("AUTOMATIC_TRANSPORTS_UNAVAILABLE")
@@ -84,10 +85,10 @@ def profiles(url, identity, expected, port):
             yield label, trial
 
 
-def verify_profile(admin, account_id, expected_exit, listen_port):
-    """Exercise the current automatic link and both of its transports on a disposable peer."""
+def verify_profile(admin, profile_id, expected_exit, listen_port):
+    """Exercise the current automatic link and both of its transports on the fixed test peer."""
     binary = str(Path(sys.argv[1]).resolve())
-    with issued_profile(admin, account_id, automatic=True) as (url, identity):
+    with issued_profile(admin, profile_id, automatic=True) as (url, identity):
         trials = dict(profiles(url, identity, expected_exit, listen_port))
         args = {expected_exit}, "2603:c020:c015:8100::10"
         for label in ("AUTO_BOTH", "HY2_ONLY", "WG_ONLY"):
@@ -112,7 +113,7 @@ def verify_profile(admin, account_id, expected_exit, listen_port):
         print("PRODUCTION_AUTOMATIC_095_AND_FALLBACK=PASS", flush=True)
 
 
-def measure(admin, account_id, expected_exit, listen_port):
+def measure(admin, profile_id, expected_exit, listen_port):
     address = public_address(HOST, 443)
     if str(verify_exit(address, DIRECT)) == expected_exit:
         raise RuntimeError("ORIGIN_CONTROL_INVALID")
@@ -125,7 +126,7 @@ def measure(admin, account_id, expected_exit, listen_port):
         failed |= "INCOMPLETE" in (down, up)
 
     report("DIRECT", DIRECT)
-    with issued_profile(admin, account_id, automatic=True) as (url, identity):
+    with issued_profile(admin, profile_id, automatic=True) as (url, identity):
         for label, profile in profiles(url, identity, expected_exit, listen_port):
             with running_core(str(Path(sys.argv[1]).resolve()), profile):
                 time.sleep(.5)
@@ -139,9 +140,9 @@ def measure(admin, account_id, expected_exit, listen_port):
 if __name__ == "__main__":
     try:
         if os.environ.get("TRIAL") == "verify":
-            main(verify_profile, primary_only=True)
+            main(verify_profile)
         else:
-            main(measure, quota_bytes=320 * 2**20, primary_only=True)
+            main(measure)
     except Exception as error:
         code = str(error)
         if not isinstance(error, RuntimeError) or not re.fullmatch("[A-Z0-9_]{1,80}", code):

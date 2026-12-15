@@ -1,7 +1,5 @@
 name: Verify a production-issued FlClash profile
 on:
-  # Each end-to-end run consumes two non-reusable production addresses.
-  # Scheduled service checks live in oracle-health.yml.
   workflow_dispatch:
 permissions:
   contents: read
@@ -16,11 +14,11 @@ jobs:
       ORACLE_CI_OPS_KEY: ${{ secrets.ORACLE_CI_OPS_KEY }}
       ORACLE_CI_KNOWN_HOSTS: ${{ secrets.ORACLE_CI_KNOWN_HOSTS }}
     with:
-      needed_addresses: 2
+      needed_addresses: 0
 
   issued-profile:
     needs: capacity
-    if: github.ref == 'refs/heads/main' && needs.capacity.outputs.can_enroll == 'true'
+    if: github.ref == 'refs/heads/main' && needs.capacity.result == 'success'
     runs-on: ubuntu-24.04
     environment:
       name: oracle-ops
@@ -39,15 +37,16 @@ jobs:
           echo "8ec92e7b2fdc6b853ba00156bab7e4e965c8b0d843b8c4ac8ab98795f02ad524  $candidate" | sha256sum --check --status
           gzip -dc "$candidate" > "$RUNNER_TEMP/mihomo-1.19.33"
           chmod 700 "$RUNNER_TEMP/mihomo-1.19.33"
-      - name: Issue, download, connect, and retire a dedicated profile
+      - name: Check the dedicated fixed profile and both of its transports
         env:
           TRIAL: verify
           ADMIN_LOCAL_ACCEPTANCE_USERNAME: ${{ secrets.ORACLE_ADMIN_LOCAL_USERNAME }}
           ADMIN_LOCAL_ACCEPTANCE_PASSWORD: ${{ secrets.ORACLE_ADMIN_LOCAL_PASSWORD }}
         run: python3 ops/flclash-diagnosis/issued_095.py "$RUNNER_TEMP/mihomo-1.19.33"
   windows-flclash:
-    needs: capacity
-    if: github.ref == 'refs/heads/main' && needs.capacity.outputs.can_enroll == 'true'
+    # One WireGuard key cannot roam between two simultaneous runners.
+    needs: [capacity, issued-profile]
+    if: github.ref == 'refs/heads/main' && needs.capacity.result == 'success'
     runs-on: windows-2025
     environment:
       name: oracle-ops

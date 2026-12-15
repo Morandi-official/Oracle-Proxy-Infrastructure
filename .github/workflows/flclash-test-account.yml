@@ -1,0 +1,52 @@
+name: Prepare or verify the fixed FlClash test device
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        type: choice
+        description: Check the existing binding or provision it once
+        default: check
+        options: [check, provision]
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: flclash-issued-profile-check
+  cancel-in-progress: false
+jobs:
+  capacity:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/oracle-health.yml
+    secrets:
+      ORACLE_CI_OPS_KEY: ${{ secrets.ORACLE_CI_OPS_KEY }}
+      ORACLE_CI_KNOWN_HOSTS: ${{ secrets.ORACLE_CI_KNOWN_HOSTS }}
+    with:
+      needed_addresses: 1
+
+  binding:
+    needs: capacity
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    environment:
+      name: oracle-ops
+      deployment: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the isolated account and its only device
+        env:
+          ADMIN_LOCAL_ACCEPTANCE_USERNAME: ${{ secrets.ORACLE_ADMIN_LOCAL_USERNAME }}
+          ADMIN_LOCAL_ACCEPTANCE_PASSWORD: ${{ secrets.ORACLE_ADMIN_LOCAL_PASSWORD }}
+          CAN_ENROLL: ${{ needs.capacity.outputs.can_enroll }}
+          OPERATION: ${{ inputs.operation }}
+        run: |
+          set -euo pipefail
+          case "$OPERATION" in
+            check) python3 -B ops/flclash-diagnosis/test_account.py --check ;;
+            provision)
+              [[ "$CAN_ENROLL" == true ]] || { echo '::error::Insufficient verified capacity'; exit 1; }
+              python3 -B ops/flclash-diagnosis/test_account.py --provision ;;
+            *) exit 2 ;;
+          esac

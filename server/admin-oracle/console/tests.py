@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 import requests
 from allauth.core.exceptions import ImmediateHttpResponse
 from allauth.mfa.models import Authenticator
+from allauth.mfa.recovery_codes.internal.auth import RecoveryCodes
 from allauth.mfa.totp.internal.auth import TOTP, hotp_value, format_hotp_value
 from allauth.socialaccount.models import SocialAccount, SocialLogin, SocialToken
 from django.conf import settings
@@ -61,6 +62,7 @@ class AdminTests(TestCase):
         if mfa:
             records.append({'method': 'mfa', 'type': 'totp', 'at': at})
         session['account_authentication_methods'] = records
+        session['account_authentication_methods_user'] = str(user.pk)
         session.save()
         return user
 
@@ -148,6 +150,21 @@ class AdminTests(TestCase):
             {'method': 'mfa', 'type': 'totp', 'at': time.time()-7200}]
         session.save()
         self.assertEqual(self.get('/api/audit').status_code, 403)
+
+    def test_authentication_records_must_belong_to_current_user(self):
+        self.signed_in()
+        other = get_user_model().objects.create_user('different-user')
+        for owner in (str(other.pk), None):
+            with self.subTest(owner=owner):
+                session = self.client.session
+                if owner is None:
+                    del session['account_authentication_methods_user']
+                else:
+                    session['account_authentication_methods_user'] = owner
+                session.save()
+                response = self.get('/api/status')
+                self.assertEqual(response.status_code, 403)
+                self.assertEqual(response.json()['error'], 'MFA_LOGIN_REQUIRED')
 
     def test_authenticated_empty_status_is_unknown_and_audited(self):
         self.signed_in()
@@ -248,12 +265,26 @@ class AdminTests(TestCase):
         response = self.oauth_login()
         self.assertEqual(response.status_code, 302)
         self.assertEqual(self.get('/api/status').status_code, 403)
+        # GitHub alone is not an allauth reauthentication method.
+        self.assertEqual(self.get('/accounts/2fa/totp/activate/').status_code, 403)
+        self.assertNotIn('mfa.totp.secret', self.client.session)
+        self.post('/accounts/logout/')
+
+        # Simulate a host administrator supplying the initial recovery factor.
+        user = SocialAccount.objects.get(provider='github', uid='204281968').user
+        codes = RecoveryCodes.activate(user).get_unused_codes()
+        self.assertEqual(self.oauth_login().status_code, 302)
+        self.assertEqual(self.get('/api/status').json()['error'], 'MFA_ENROLLMENT_REQUIRED')
+        challenge = self.get('/accounts/2fa/totp/activate/')
+        self.assertEqual(urlsplit(challenge['Location']).path, '/accounts/2fa/reauthenticate/')
+        self.assertEqual(self.post(challenge['Location'], {'code': 'wrong'}).status_code, 200)
+        self.assertEqual(self.post(challenge['Location'], {'code': codes[0]}).status_code, 302)
         activation = self.get('/accounts/2fa/totp/activate/')
         self.assertEqual(activation.status_code, 200)
         seed = self.client.session['mfa.totp.secret']
         code = format_hotp_value(hotp_value(seed, int(time.time()) // 30))
         self.assertEqual(self.post('/accounts/2fa/totp/activate/', {'code': code}).status_code, 302)
-        self.assertEqual(self.get('/api/status').status_code, 403)  # Enrollment is not a verified login.
+        self.assertEqual(self.get('/api/status').json()['error'], 'MFA_LOGIN_REQUIRED')
         self.post('/accounts/logout/')
         response = self.oauth_login()
         self.assertIn('/accounts/2fa/authenticate/', response['Location'])
@@ -271,6 +302,11 @@ class AdminTests(TestCase):
         self.oauth_login()
         self.assertEqual(self.post('/accounts/2fa/authenticate/', {'code': code}).status_code, 200)
         self.assertEqual(self.get('/api/status').status_code, 401)
+        # The enrollment code was consumed. An unused code still works as a login factor.
+        self.assertEqual(self.post('/accounts/2fa/authenticate/', {'code': codes[0]}).status_code, 200)
+        self.assertEqual(self.get('/api/status').status_code, 401)
+        self.assertEqual(self.post('/accounts/2fa/authenticate/', {'code': codes[1]}).status_code, 302)
+        self.assertEqual(self.get('/api/status').status_code, 200)
 
     @patch('console.collector.socket.if_nameindex', return_value=[(1, 'lo'), (2, 'wg0')])
     @patch('console.collector.subprocess.run', return_value=Mock(returncode=0, stdout='active\n'))

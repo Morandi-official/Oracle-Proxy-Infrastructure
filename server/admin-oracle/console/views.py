@@ -41,8 +41,10 @@ def assurance(request):
     enrolled = Authenticator.objects.filter(user=request.user, type=Authenticator.Type.TOTP).exists()
     if not enrolled:
         return uid, 'MFA_ENROLLMENT_REQUIRED'
-    records = get_authentication_records(request)
-    valid = any(r.get('method') == 'mfa' and r.get('type') in ('totp', 'recovery_codes') and
+    records = get_authentication_records(request, request.user)
+    # A recovery code used to authorize enrollment is not an MFA login.
+    valid = any(r.get('method') == 'mfa' and not r.get('reauthenticated') and
+                r.get('type') in ('totp', 'recovery_codes') and
                 isinstance(r.get('at'), (int, float)) and 0 <= time() - r['at'] < 3600
                 for r in records)
     # A linked SocialAccount alone must never grant access to a password/session bypass.

@@ -416,6 +416,7 @@ class ClientApiTests(TestCase):
         browser=Client(enforce_csrf_checks=True,HTTP_HOST=HOST)
         browser.force_login(owner,backend='console.adapters.GitHubSessionBackend')
         saved=browser.session;at=time.time()
+        saved['account_authentication_methods_user'] = str(owner.pk)
         saved['account_authentication_methods']=[{'method':'socialaccount','provider':'github','uid':'204281968','at':at},{'method':'mfa','type':'totp','at':at}];saved.save()
         import re
         page=browser.get('/',secure=True)

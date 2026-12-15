@@ -1,44 +1,42 @@
 --- a/clients/windows/product/core/vendor/github.com/sagernet/sing-box/transport/wireguard/client_bind.go
 +++ b/clients/windows/product/core/vendor/github.com/sagernet/sing-box/transport/wireguard/client_bind.go
-@@ -7,0 +8 @@
-+	"sync/atomic"
-@@ -33 +34 @@
--	conn                *wireConn
-+	conn                atomic.Pointer[wireConn]
-@@ -55 +56 @@
--	serverConn := c.conn
-+	serverConn := c.conn.Load()
-@@ -71 +72 @@
--	serverConn = c.conn
-+	serverConn = c.conn.Load()
-@@ -85,3 +86,6 @@
--		c.conn = &wireConn{
--			PacketConn: bufio.NewUnbindPacketConn(udpConn),
--			done:       make(chan struct{}),
+@@ -73,7 +73,19 @@
+-	udpConn, err := c.dialer.ListenPacket(c.bindCtx, c.destination)
+-	if err != nil {
+-		return nil, err
+-	}
+-	serverConn = &wireConn{
+-		PacketConn: bufio.NewPacketConn(udpConn),
+-		done:       make(chan struct{}),
++	if c.destination.Addr.IsValid() && !c.destination.Addr.IsUnspecified() && c.destination.Port != 0 {
++		udpConn, err := c.dialer.DialContext(c.bindCtx, N.NetworkUDP, c.destination)
++		if err != nil {
++			return nil, err
++		}
 +		serverConn = &wireConn{
-+			conn: udpConn,
-+			// Snapshot the same remote address as the connected packet adapter
-+			// did, including when a transport later changes its winning port.
++			conn:     udpConn,
 +			endpoint: remoteEndpoint(M.SocksaddrFromNet(udpConn.RemoteAddr()).Unwrap().AddrPort()),
 +			done:     make(chan struct{}),
-@@ -94 +98 @@
--		c.conn = &wireConn{
++		}
++	} else {
++		udpConn, err := c.dialer.ListenPacket(c.bindCtx, c.destination)
++		if err != nil {
++			return nil, err
++		}
 +		serverConn = &wireConn{
-@@ -99 +103,2 @@
--	return c.conn, nil
-+	c.conn.Store(serverConn)
-+	return serverConn, nil
-@@ -126 +131 @@
++			PacketConn: bufio.NewPacketConn(udpConn),
++			done:       make(chan struct{}),
++		}
+@@ -111 +123 @@
 -	n, addr, err := udpConn.ReadFrom(packets[0])
 +	n, endpoint, err := udpConn.readEndpoint(packets[0])
-@@ -142 +147 @@
+@@ -127 +139 @@
 -	eps[0] = remoteEndpoint(M.SocksaddrFromNet(addr).Unwrap().AddrPort())
 +	eps[0] = endpoint
-@@ -158 +163 @@
--	common.Close(common.PtrOrNil(c.conn))
-+	common.Close(common.PtrOrNil(c.conn.Load()))
-@@ -216,3 +221,16 @@
--	conn   net.Conn
+@@ -171 +183 @@
+-		_, err = udpConn.WriteTo(buf, M.SocksaddrFromNetIP(destination).UDPAddr())
++		_, err = udpConn.WriteToUDPAddrPort(buf, destination)
+@@ -200,2 +212,23 @@
 -	access sync.Mutex
 -	done   chan struct{}
 +	conn     net.Conn
@@ -57,7 +55,14 @@
 +		return n, nil, err
 +	}
 +	return n, remoteEndpoint(M.SocksaddrFromNet(addr).Unwrap().AddrPort()), nil
-@@ -236 +254,5 @@
++}
++
++func (w *wireConn) WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (int, error) {
++	if w.conn != nil {
++		return w.conn.Write(b)
++	}
++	return w.PacketConn.WriteTo(b, M.SocksaddrFromNetIP(addr).UDPAddr())
+@@ -212 +245,5 @@
 -	w.PacketConn.Close()
 +	if w.conn != nil {
 +		w.conn.Close()

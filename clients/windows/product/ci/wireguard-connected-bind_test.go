@@ -52,7 +52,7 @@ func TestOracleConnectedWireGuardBind(t *testing.T) {
 	// The native port selector may change its reported address after the dial.
 	pinned := &oracleReportedRemote{Conn: socket, address: target}
 	// The configured WG port and the actual fixed/adaptive carrier can differ.
-	bind := NewClientBind(context.Background(), nil, oracleBindDialer{socket: pinned}, true, netip.MustParseAddrPort("192.0.2.2:51820"), [3]uint8{1, 2, 3})
+	bind := NewClientBind(context.Background(), nil, oracleBindDialer{socket: pinned}, M.SocksaddrFromNetIP(netip.MustParseAddrPort("192.0.2.2:51820")), [3]uint8{1, 2, 3})
 	readers, _, err := bind.Open(0)
 	if err != nil {
 		t.Fatal(err)
@@ -147,7 +147,7 @@ func TestOracleParallelFirstWireGuardBind(t *testing.T) {
 	t.Cleanup(func() { client.Close(); remote.Close() })
 	socket := &oracleReportedRemote{Conn: client, address: net.UDPAddrFromAddrPort(peer)}
 	d := &oracleBlockedDialer{oracleBindDialer: oracleBindDialer{socket: socket}, started: make(chan struct{}), release: make(chan struct{})}
-	b := NewClientBind(context.Background(), nil, d, true, peer, [3]uint8{})
+	b := NewClientBind(context.Background(), nil, d, M.SocksaddrFromNetIP(peer), [3]uint8{})
 	if _, _, err := b.Open(0); err != nil {
 		t.Fatal(err)
 	}

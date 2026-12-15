@@ -33,6 +33,28 @@ class RecoveryPatchBoundaries(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'PINNED_WINDOWS_TUN_SOURCE_REQUIRED'):
             vendor.patched(b'unreviewed native dependency')
 
+    def test_only_our_tunnel_interface_may_be_modified(self):
+        with self.assertRaisesRegex(ValueError,'PINNED_WINDOWS_INTERFACE_SOURCE_REQUIRED'):
+            vendor.patched_interface(b'unreviewed interface dependency')
+        body = b'''func enforce() {
+	for {
+		for {
+			if row.InterfaceLUID == tunInterface { tunRow.Set(); continue }
+			// InitializeIpInterfaceEntry
+			updateRow.WeakHostSend = false
+			updateRow.Set()
+		}
+	}
+}
+func preserve() {}
+'''
+        with patch.object(vendor,'INTERFACE_PREIMAGE',hashlib.sha256(body).hexdigest()):
+            actual=vendor.patched_interface(body)
+        self.assertIn(b'tunRow.Set()',actual)
+        self.assertNotIn(b'updateRow.',actual)
+        self.assertIn(b'leaving non-tunnel interface unchanged',actual)
+        self.assertIn(b'func preserve()',actual)
+
     def test_cold_creation_has_no_open_by_name_fallback_and_recovery_is_fixed(self):
         # Synthetic anchors exercise the exact-replacement boundary; no binary
         # or third-party code is executed by this test.

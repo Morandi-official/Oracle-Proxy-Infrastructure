@@ -10,7 +10,9 @@ from pathlib import Path
 import sys
 
 TARGET = Path(__file__).resolve().parents[1] / 'core/vendor/github.com/sagernet/sing-tun/tun_windows.go'
-PREIMAGE = 'b0e7348b6fee66dbef5fe0851585d10ce2c07691c353cd14b3af4383ab09bb5c'
+PREIMAGE = '6b0afb3a803508975dd9c97bc1d07c3e67f9bfcaba85f3227f3154a6d2e7fb2e'
+INTERFACE_TARGET = TARGET.with_name('tun_interface_windows.go')
+INTERFACE_PREIMAGE = '8f0f43c11f1a396e63bd4636c8112c92cdaf02fb67f30eba18486f893ded8e73'
 WINTUN_TARGET = TARGET.parent / 'internal/wintun/wintun_windows.go'
 WINTUN_PREIMAGE = 'b20c036332f305d8a6e207becd05b9763a8868e78682101922e388111cceb985'
 WINTUN_WITNESS = r'''// ObserveOracleAdapterCreate enables one fixed timing witness on the
@@ -705,6 +707,21 @@ def patched(original):
     return (source[:start] + BODY + source[end:]).encode('utf-8')
 
 
+def patched_interface(original):
+    # Upstream 9920e8469dfc also disables WeakHostSend on unrelated devices.
+    # Preserve the tunnel-only repair logic and observe other interfaces read-only.
+    if hashlib.sha256(original).hexdigest() != INTERFACE_PREIMAGE:
+        raise ValueError('PINNED_WINDOWS_INTERFACE_SOURCE_REQUIRED')
+    source = original.decode('utf-8')
+    start = source.index('\t\t\t// InitializeIpInterfaceEntry')
+    end = source.index('\n\t\t}\n\t}\n}', start)
+    warning = '''			if t.options.Logger != nil {
+				t.options.Logger.Warn(addressFamilyName(family), " weak host send enabled on ", interfaceName,
+					", leaving non-tunnel interface unchanged")
+			}'''
+    return (source[:start] + warning + source[end:]).encode('utf-8')
+
+
 def patched_wintun(original):
     if hashlib.sha256(original).hexdigest() != WINTUN_PREIMAGE:
         raise ValueError('PINNED_WINTUN_BINDING_SOURCE_REQUIRED')
@@ -720,7 +737,9 @@ def main():
         raise ValueError('NO_ARGUMENTS_SUPPORTED')
     tun = patched(TARGET.read_bytes())
     wintun = patched_wintun(WINTUN_TARGET.read_bytes())
+    interface = patched_interface(INTERFACE_TARGET.read_bytes())
     TARGET.write_bytes(tun)
+    INTERFACE_TARGET.write_bytes(interface)
     WINTUN_TARGET.write_bytes(wintun)
     print('PINNED_WINDOWS_ROUTE_CREATION_PATCH=PASS')
 

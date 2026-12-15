@@ -29,7 +29,7 @@ def main():
     if sys.argv[1:]:raise ValueError('NO_ARGUMENTS_SUPPORTED')
     stack=patched(TARGET.read_bytes())
     bind=TARGET.with_name('client_bind.go')
-    if hashlib.sha256(bind.read_bytes()).hexdigest()!='d9d08284b63c18b3827115ef41ed5c034a5e84c40a43363c2baca170254b1e18':
+    if hashlib.sha256(bind.read_bytes()).hexdigest()!='d9e682594f1643394af01d89786b60cff8c0ed5b3ecd60dc78e5bae024b4d09c':
         raise ValueError('PINNED_WIREGUARD_BIND_SOURCE_REQUIRED')
     here=Path(__file__).resolve().parent
     # Normalize checkout line endings before applying to go mod vendor's source.

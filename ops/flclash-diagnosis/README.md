@@ -55,11 +55,15 @@ WireGuard 使用 `windows-stock/origin` 的临时对端和 HTTP 服务，上传 
 
 ## 验证 50 Mbps 目标
 
-高速订阅的上行和下行目标均为 72 Mbps。服务端单流初始接收窗口由 2 MiB 调为 4 MiB，连接初始窗口由 4 MiB 调为 8 MiB，单连接总上限仍为 8 MiB。按上面的方法，在无额外随机丢包的 100 Mbps 对称模拟链路上，往返 270 ms，上传和下载各 16 MiB。两轮高速档的上传中位数为 61.10 Mbps，下载为 61.38 Mbps。仅比较接收窗口时，往返 350 ms，上传中位数从 54.44 提升至 58.79 Mbps。该实验无法预测公网限速或丢包。
+旧高速订阅的上行和下行目标均为 72 Mbps。服务端单流初始接收窗口由 2 MiB 调为 4 MiB，连接初始窗口由 4 MiB 调为 8 MiB，单连接总上限仍为 8 MiB。按上面的方法，在无额外随机丢包的 100 Mbps 对称模拟链路上，往返 270 ms，上传和下载各 16 MiB。两轮高速档的上传中位数为 61.10 Mbps，下载为 61.38 Mbps。仅比较接收窗口时，往返 350 ms，上传中位数从 54.44 提升至 58.79 Mbps。该实验无法预测公网限速或丢包。
 
-在 GitHub Actions 手动运行 `flclash-095-performance.yml`。选择 `issued` 测两端的实际订阅，选择 `compare` 比较候选速率。每次会占用一个独立 WireGuard 地址，撤销设备后地址仍保留。先查看 Oracle 预检的 `FLCLASH_FREE_IPV4`，为零时不要反复运行。测试使用独立临时账号，核对 HTTPS 出口后每方向并发传输六份 4 MiB 数据，按整组墙钟时间计算。只要有一份不完整就标为 INCOMPLETE。此测试使用对应内核的本地代理端口，不包含手机或 Windows 的系统 TUN 栈。
+在 GitHub Actions 手动运行 `flclash-095-performance.yml`。`issued` 比较直连与自动订阅，`compare` 还会从同一份配置中分别选取 Hysteria2 和 WireGuard 对照。先核对出口，再按方向并发传输六份 4 MiB 数据，计时包含建连。只要有一份不完整就标为 INCOMPLETE。测试使用内核的本地代理端口，不包含系统 TUN 栈。
 
-## 普通订阅的速率选择
+`flclash-issued-profile-check.yml` 按 Linux、Windows 的顺序验证自动订阅、两条线路和备用 DNS，并在 Windows 检查 TUN 路由。两端均从 v0.9.5 的固定内核提交构建。命令行测试在核验源文件摘要后启用监听和 TUN 初始化，代替 Flutter 完成这两步。测试不涵盖 Android 真机、用户接入网络或 Flutter 界面。
+
+云端测速与兼容性验收串行使用 [固定测试账号](../../docs/github-environments.md#固定测试设备与原生验收隔离) 的同一台设备和地址。每次运行均校验固定绑定，不生成临时设备。2026 年 12 月 15 日，[自动订阅](https://github.com/Morandi-official/Oracle-Proxy-Infrastructure/actions/runs/49480683554) 测得下载 49.39、上传 46.19 Mbps。[另一台云端运行机的对照](https://github.com/Morandi-official/Oracle-Proxy-Infrastructure/actions/runs/49481566591) 测得自动订阅 45.14 / 41.24、单独 Hysteria2 44.32 / 39.49、单独 WireGuard 22.94 / 36.46 Mbps。两次均未达到双向 50 Mbps。
+
+## 历史固定速率对照
 
 [Oracle 直连测试](https://github.com/Morandi-official/Oracle-Proxy-Infrastructure/actions/runs/49097937303)从服务器到伦敦 Clouvider 测到下载 53.17、上传 58.24 Mbps。为比较接近这一量级的链路，在 60 Mbps 对称限速、180 ms RTT、无额外随机丢包的回环环境下，使用上述 16 MiB 负载，每档两轮。下表为中位数，不能推定 Oracle 有固定 60 Mbps 上限。
 
@@ -71,7 +75,7 @@ WireGuard 使用 `windows-stock/origin` 的临时对端和 HTTP 服务，上传 
 | 双向 59 | 52.67 | 52.87 | 196 |
 | 双向 72 | 50.25 | 49.85 | 265 |
 
-两端普通订阅采用 59 Mbps。更快的网络可以比较高速档。55 Mbps 及以下的瓶颈、共享出口、协议开销与重传都可能使有效吞吐低于 50 Mbps。
+旧普通订阅采用 59 Mbps。当前自动订阅采用双向自适应。55 Mbps 及以下的瓶颈、共享出口、协议开销与重传都可能使有效吞吐低于 50 Mbps。
 
 ## 发布范围
 

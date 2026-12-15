@@ -62,12 +62,7 @@ jobs:
           go-version: '1.26.4'
           cache-dependency-path: stock-core/go.sum
       - name: Build the pinned FlClash 0.9.5 core with CLI listeners
-        working-directory: stock-core
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = fea29264f541cba170bb8b7dda84697aa1dbcc3b
-          git apply --unidiff-zero "$GITHUB_WORKSPACE/ops/flclash-diagnosis/flclash-0896-headless-listeners.patch"
-          CGO_ENABLED=0 go build -mod=readonly -trimpath -tags with_gvisor -o "$RUNNER_TEMP/core-095" .
+        run: python3 -B ops/flclash-diagnosis/build_095.py
       - name: Check Oracle egress and measure the fixed test subscription
         env:
           ADMIN_LOCAL_ACCEPTANCE_USERNAME: ${{ secrets.ORACLE_ADMIN_LOCAL_USERNAME }}

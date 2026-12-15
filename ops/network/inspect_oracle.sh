@@ -2,7 +2,11 @@
 # A scheduled check must never execute an arbitrary historical request.json.
 set -euo pipefail
 [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]]
-[[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" && -n "$CI_KEY" && -n "$KNOWN_HOSTS" ]]
+[[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+[[ -n "$CI_KEY" && -n "$KNOWN_HOSTS" ]] || {
+  echo '::error::Oracle read-only SSH credentials were not passed to the inspection job.'
+  exit 2
+}
 umask 077
 directory=$(mktemp -d "$RUNNER_TEMP/oracle-inspect-XXXXXX")
 trap 'rm -rf -- "$directory"' EXIT

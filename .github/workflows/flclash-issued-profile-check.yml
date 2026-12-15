@@ -12,6 +12,9 @@ jobs:
   capacity:
     if: github.ref == 'refs/heads/main'
     uses: ./.github/workflows/oracle-health.yml
+    secrets:
+      ORACLE_CI_OPS_KEY: ${{ secrets.ORACLE_CI_OPS_KEY }}
+      ORACLE_CI_KNOWN_HOSTS: ${{ secrets.ORACLE_CI_KNOWN_HOSTS }}
     with:
       needed_addresses: 2
 

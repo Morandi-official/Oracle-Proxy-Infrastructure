@@ -4,6 +4,11 @@ on:
     - cron: '17,47 * * * *'
   workflow_dispatch:
   workflow_call:
+    secrets:
+      ORACLE_CI_OPS_KEY:
+        required: true
+      ORACLE_CI_KNOWN_HOSTS:
+        required: true
     inputs:
       needed_addresses:
         type: number

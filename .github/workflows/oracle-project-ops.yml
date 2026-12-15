@@ -53,6 +53,9 @@ jobs:
     needs: plan
     if: needs.plan.outputs.inspection == 'true'
     uses: ./.github/workflows/oracle-health.yml
+    secrets:
+      ORACLE_CI_OPS_KEY: ${{ secrets.ORACLE_CI_OPS_KEY }}
+      ORACLE_CI_KNOWN_HOSTS: ${{ secrets.ORACLE_CI_KNOWN_HOSTS }}
     with:
       preflight: true
 

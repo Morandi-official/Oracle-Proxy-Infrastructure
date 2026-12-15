@@ -84,32 +84,37 @@ WEB_CHECK = """
 import hashlib,json,sqlite3,sys,uuid
 db = sqlite3.connect('file:/var/lib/oracle-proxy-admin/admin.sqlite3?mode=ro', uri=True, timeout=2)
 db.execute('PRAGMA query_only=ON')
-target, records = json.load(sys.stdin)
-owners = {str(uuid.UUID(uid)) for uid, name in db.execute('SELECT user_id,username FROM console_clientaccount')
-          if hashlib.sha256(name.casefold().encode()).hexdigest() == target}
+salt, records = json.load(sys.stdin)
+owners = {str(uuid.UUID(uid)):hashlib.sha256((salt + name.casefold()).encode()).hexdigest()
+          for uid, name in db.execute('SELECT user_id,username FROM console_clientaccount')}
 result = []
 for key, owner, at, fingerprint in records:
-    if owners != {owner}: continue
+    if owner not in owners: continue
     if db.execute('SELECT 1 FROM console_clientsession WHERE public_key=?', (key,)).fetchone(): continue
     if db.execute('SELECT 1 FROM console_flclashprofile WHERE public_key=?', (key,)).fetchone(): continue
     proof = db.execute('''SELECT 1 FROM console_audit WHERE actor='system:client-api'
         AND action='device.deleted' AND resource=? AND abs(strftime('%s',occurred_at)-?)<=15''',
         (fingerprint, at)).fetchall()
-    if len(proof) == 1: result.append(fingerprint)
+    if len(proof) == 1: result.append([fingerprint, owners[owner]])
 print(json.dumps(result))
 """
 
 
-def web_evidence(owner, rows):
+def web_evidence(salt, rows):
     account = pwd.getpwnam('oracle-proxy-admin')
     req = [(row['key'], row['user_id'], row['deleted_at'], fingerprint(row['key'])) for row in rows]
     result = subprocess.run(['/usr/bin/python3', '-I', '-B', '-c', WEB_CHECK],
-                            input=json.dumps((owner, req)), capture_output=True, text=True,
+                            input=json.dumps((salt, req)), capture_output=True, text=True,
                             user=account.pw_uid, group=account.pw_gid, extra_groups=[], timeout=6, check=True)
-    return set(json.loads(result.stdout))
+    pairs = json.loads(result.stdout)
+    matches = {value for _, value in pairs}
+    if len(matches) != 1:
+        return set()
+    print('CI_MONITOR_ACCOUNT_CHECK=' + matches.pop(), flush=True)
+    return {fp for fp, _ in pairs}
 
 
-def eligible(db, jobs, owner, live, now, evidence=web_evidence):
+def eligible(db, jobs, salt, live, now, evidence=web_evidence):
     matching, updated, gateway, keys, networks, leases = live
     stats = Counter(controller_match=int(matching))
     occupied, hashes = Counter(), Counter()
@@ -173,7 +178,7 @@ def eligible(db, jobs, owner, live, now, evidence=web_evidence):
             continue
         candidates.append((runs[0], platform, dict(row)))
     stats['detached'] = len(candidates)
-    verified = evidence(owner, [r for _, _, r in candidates])
+    verified = evidence(salt, [r for _, _, r in candidates])
     counts = Counter((run, platform) for run, platform, _ in candidates)
     result = []
     for run in jobs:
@@ -188,8 +193,8 @@ def eligible(db, jobs, owner, live, now, evidence=web_evidence):
     return result if matching else []
 
 
-def inspect(owner, revision):
-    if (os.geteuid() != 0 or not re.fullmatch('[0-9a-f]{64}', owner)
+def inspect(salt, revision):
+    if (os.geteuid() != 0 or not re.fullmatch('[0-9a-f]{64}', salt)
             or not re.fullmatch('[0-9a-f]{40}', revision)
             or json.loads((HERE / 'request.json').read_text()) !=
             {'operation':'deploy','request_id':'flclash-hysteria2-rollout'}):
@@ -200,7 +205,7 @@ def inspect(owner, revision):
     with closing(sqlite3.connect(LEDGER.as_uri()+'?mode=ro', uri=True, timeout=2)) as db:
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA query_only=ON')
-        rows = eligible(db, jobs, owner, observation(), int(time.time()))
+        rows = eligible(db, jobs, salt, observation(), int(time.time()))
     print('CI_MONITOR_ELIGIBLE=' + str(len(rows)), flush=True)
     return rows
 

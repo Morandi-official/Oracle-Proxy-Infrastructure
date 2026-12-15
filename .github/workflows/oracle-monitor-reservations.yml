@@ -7,7 +7,31 @@ concurrency:
   group: oracle-project-root-operations
   cancel-in-progress: false
 jobs:
+  identity:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    environment:
+      name: windows-client-acceptance
+      deployment: false
+    outputs:
+      digest: ${{ steps.identity.outputs.digest }}
+    steps:
+      - id: identity
+        env:
+          ACCOUNT: ${{ secrets.ORACLE_CLIENT_ACCEPTANCE_USERNAME }}
+        run: |
+          test -n "$ACCOUNT"
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import hashlib, os
+          salt = hashlib.sha256(os.environ['GITHUB_RUN_ID'].encode()).hexdigest()
+          print('digest=' + hashlib.sha256((salt + os.environ['ACCOUNT'].casefold()).encode()).hexdigest())
+          PY
+
   review:
+    outputs:
+      digest: ${{ steps.probe.outputs.digest }}
+      count: ${{ steps.probe.outputs.count }}
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -18,14 +42,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Match completed hosted probes against both revocations and active interfaces
+      - id: probe
+        name: Match completed hosted probes against both revocations and active interfaces
         env:
           CI_KEY: ${{ secrets.ORACLE_CI_OPS_KEY }}
           KNOWN_HOSTS: ${{ secrets.ORACLE_CI_KNOWN_HOSTS }}
-          ACCEPTANCE_USER: ${{ secrets.ORACLE_CLIENT_ACCEPTANCE_USERNAME }}
         run: |
           set -euo pipefail
-          [[ -n "$CI_KEY" && -n "$KNOWN_HOSTS" && -n "$ACCEPTANCE_USER" && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ -n "$CI_KEY" && -n "$KNOWN_HOSTS" && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
           python3 -B ops/oracle-project/inspect_readiness.py --check-request
           umask 077
           d=$(mktemp -d "$RUNNER_TEMP/ci-ledger-XXXXXX")
@@ -37,6 +61,15 @@ jobs:
             -o "UserKnownHostsFile=$d/known_hosts" -o ConnectTimeout=12 -o HostKeyAlias=152.67.156.100)
           source ops/network/select_ssh_endpoint.sh
           select_project_endpoint "$GITHUB_SHA" "${ssh_cmd[@]}"
-          python3 -c 'import os,hashlib; print("ci-monitor-review-v1",os.environ["GITHUB_SHA"],hashlib.sha256(os.environ["ACCEPTANCE_USER"].casefold().encode()).hexdigest())' |
-            "${ssh_cmd[@]}" "$PROXY_SSH_TARGET" "configure $GITHUB_SHA" | tee "$d/report"
+          python3 -c 'import os,hashlib; print("ci-monitor-review-v1",os.environ["GITHUB_SHA"],hashlib.sha256(os.environ["GITHUB_RUN_ID"].encode()).hexdigest())' |
+            "${ssh_cmd[@]}" "$PROXY_SSH_TARGET" "configure $GITHUB_SHA" > "$d/report"
           grep -Eq '^CI_MONITOR_ELIGIBLE=[0-9]{1,2}$' "$d/report"
+          grep -E '^CI_MONITOR_(ELIGIBLE|REVIEW)=' "$d/report"
+          sed -n -E 's/^CI_MONITOR_ACCOUNT_CHECK=([0-9a-f]{64})$/digest=\1/p; s/^CI_MONITOR_ELIGIBLE=([0-9]{1,2})$/count=\1/p' "$d/report" >> "$GITHUB_OUTPUT"
+
+  match:
+    needs: [identity, review]
+    if: needs.review.outputs.count != '0' && needs.identity.outputs.digest != '' && needs.identity.outputs.digest == needs.review.outputs.digest
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo 'Dedicated test account independently verified. No addresses changed.' >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,45 @@
+name: Verify isolated native test identity
+on:
+  workflow_call:
+    inputs:
+      require_live:
+        type: boolean
+        default: false
+    outputs:
+      verified:
+        value: ${{ jobs.identity.outputs.verified }}
+permissions:
+  contents: read
+jobs:
+  # Reusable admission check for native clients that generate a fresh key
+  # at login. Never use a personal account or the fixed FlClash subscription.
+  identity:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    environment:
+      name: windows-client-acceptance
+      deployment: false
+    outputs:
+      verified: ${{ steps.check.outputs.verified }}
+    steps:
+      - id: check
+        name: Require a dedicated native login and a fixed test address fixture
+        env:
+          ACCOUNT: ${{ secrets.ORACLE_CLIENT_ACCEPTANCE_USERNAME }}
+          APPROVED: ${{ vars.ORACLE_NATIVE_TEST_USERNAME }}
+          FIXTURE: ${{ vars.ORACLE_NATIVE_TEST_FIXTURE }}
+          REQUIRED: ${{ inputs.require_live }}
+        run: |
+          set -euo pipefail
+          if [[ "$ACCOUNT" =~ ^ci-native-[a-z0-9][a-z0-9-]{0,40}$ && "$ACCOUNT" == "$APPROVED" &&
+                "$FIXTURE" == "fixed-addresses-no-production-allocation-v1" ]]; then
+            echo 'verified=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'verified=false' >> "$GITHUB_OUTPUT"
+            echo 'Live native login held. No verified isolated address fixture for this account.' >> "$GITHUB_STEP_SUMMARY"
+            if [[ "$REQUIRED" == true ]]; then
+              echo "::error::Real native acceptance is required for this request."
+              exit 1
+            fi
+          fi

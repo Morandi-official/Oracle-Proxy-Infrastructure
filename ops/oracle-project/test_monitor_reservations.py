@@ -74,21 +74,19 @@ class RetiredProbes(unittest.TestCase):
                 self.assertFalse(self.review())
                 self.db.rollback()
 
-    def test_review_is_bound_to_revision_and_does_not_configure(self):
-        revision = 'a'*40
-        for sha in (revision,'b'*40):
-            data = f'ci-monitor-review-v1 {sha} {"e"*64}\n'.encode()
+    def test_completed_maintenance_requests_are_no_longer_authorized(self):
+        revision, salt, plan = 'a'*40, 'e'*64, 'b'*64
+        for message in (f'ci-monitor-review-v1 {revision} {salt}',
+                        f'ci-monitor-archive-v1 {revision} {salt} {plan}',
+                        f'ci-retired-pool-v1 {revision} {salt}',
+                        f'ci-retired-pool-v1 {revision} {salt} {plan}'):
             with (patch.object(operations.os,'geteuid',return_value=0),
                   patch.object(operations.sys,'stdin') as stdin,
                   patch.object(operations,'run') as run):
-                stdin.buffer = io.BytesIO(data)
-                if sha == revision:
+                stdin.buffer = io.BytesIO((message + '\n').encode())
+                with self.assertRaises(ValueError):
                     operations.main(['configure',revision])
-                    self.assertEqual(run.call_args.kwargs['input'], b'e'*64)
-                else:
-                    with self.assertRaises(ValueError):
-                        operations.main(['configure',revision])
-                    run.assert_not_called()
+                run.assert_not_called()
 
     def batch(self):
         for index in range(4,30):

@@ -158,11 +158,17 @@ def main():
      page.keyboard.press('Escape');expect(page.locator('#help-users')).not_to_be_visible()
      help_icon.focus();expect(page.locator('#help-users')).to_be_visible()
      page.keyboard.press('Escape');page.locator('#user-editor > summary').click()
+     def save_user():
+      # A Playwright click can return before the asynchronous POST. The
+      # editor closes only after a successful save and render.
+      page.get_by_role('button',name='保存用户',exact=True).click()
+      expect(page.locator('#user-form')).not_to_be_visible()
+
      label='CI browser user <b>literal</b>'
      page.locator('#user-form [name=username]').fill('ci-user01');page.locator('#user-form [name=password]').fill('synthetic-password-only-123')
      page.locator('#user-form [name=name]').fill(label);page.locator('#user-form [name=quota]').fill('1')
      page.locator('#user-form [name=download_mbps]').fill('12.5');page.locator('#user-form [name=upload_mbps]').fill('3')
-     page.get_by_role('button',name='保存用户',exact=True).click()
+     save_user()
      row=page.locator('#user-rows tr').filter(has_text=label);expect(row).to_contain_text('可用')
      assert page.locator('#user-rows b').count()==0
      user=engine.snapshot()['users'][0]
@@ -171,7 +177,7 @@ def main():
      row.get_by_role('button',name='编辑',exact=True).click()
      page.locator('#user-form [name=ingress_access]').select_option('both')
      page.locator('#user-form [name=ingress_preferred]').select_option('backup')
-     page.get_by_role('button',name='保存用户',exact=True).click()
+     save_user()
      expect(row).to_contain_text('备用')
      assert engine.ingress_policy(user['id'])=={'access':'both','preferred':'backup'}
      row.get_by_role('button',name='编辑',exact=True).click()
@@ -179,7 +185,7 @@ def main():
      page.locator('#user-form [name=ingress_access]').select_option('primary')
      expect(page.locator('#user-form [name=ingress_preferred]')).to_have_value('primary')
      assert page.locator('#user-form [name=ingress_preferred] option[value=backup]').evaluate('(option)=>option.disabled')
-     page.get_by_role('button',name='保存用户',exact=True).click()
+     save_user()
      assert engine.ingress_policy(user['id'])=={'access':'primary','preferred':'primary'}
      print(f'SYNTHETIC_{name.upper()}_INGRESS_POLICY_DEFAULT_EDIT_PREFERENCE_AND_REVOKE_ROUNDTRIP=PASS',flush=True)
      expect(row).to_contain_text('最终到期：长期');expect(row).to_contain_text('12.5 Mbps')
@@ -212,7 +218,7 @@ def main():
      page.get_by_role('button',name='↻ 刷新',exact=True).click()
      row.get_by_role('button',name='编辑',exact=True).click()
      expect(page.locator('#user-form [name=quota]')).to_have_value('1.073741824')
-     page.get_by_role('button',name='保存用户',exact=True).click()
+     save_user()
      assert engine.snapshot()['users'][0]['quota']==1073741824
      page.locator('#peer-form [name=name]').fill('CI New Windows PC');page.locator('#peer-form [name=public_key]').fill(fixture.KEY3)
      page.get_by_role('button',name='保存设备',exact=True).click()
@@ -275,11 +281,11 @@ def main():
      print(f'SYNTHETIC_{name.upper()}_DIRECT_DEVICE_AND_PENDING_DELETE_RETAIN_USAGE_AND_RELEASE_SLOT=PASS',flush=True)
      print(f'SYNTHETIC_{name.upper()}_PENDING_CONFIRMED_DEVICE_PRESENCE_AND_TEXT_ESCAPE=PASS',flush=True)
      row.get_by_role('button',name='编辑',exact=True).click();page.locator('#user-form [name=enabled]').uncheck()
-     page.get_by_role('button',name='保存用户',exact=True).click();expect(row).to_contain_text('已禁用');assert not driver.allowed
+     save_user();expect(row).to_contain_text('已禁用');assert not driver.allowed
      row.get_by_role('button',name='编辑',exact=True).click();page.locator('#user-form [name=enabled]').check()
-     page.get_by_role('button',name='保存用户',exact=True).click();expect(row).to_contain_text('可用')
+     save_user();expect(row).to_contain_text('可用')
      row.get_by_role('button',name='编辑',exact=True).click();page.locator('#user-form [name=expires]').fill('2020-01-01T00:00')
-     page.get_by_role('button',name='保存用户',exact=True).click();expect(row).to_contain_text('已到期');assert not driver.allowed
+     save_user();expect(row).to_contain_text('已到期');assert not driver.allowed
      page.locator('#budget-editor > summary').click()
      page.locator('#budget-form [name=source]').select_option('manual')
      page.locator('#budget-form [name=prior]').fill('10');page.locator('#budget-form [name=confirm]').check();page.locator('#budget-form [name=guard]').check()
@@ -298,6 +304,7 @@ def main():
      page.locator('#budget-form [name=source]').select_option('official')
      page.locator('#budget-form [name=confirm]').check()
      page.get_by_role('button',name='保存出站保护策略',exact=True).click()
+     expect(page.locator('#budget-form [name=source]')).to_have_value('keep')
      assert engine.budget_state()['estimated_used_bytes']>=int(1.25*2**30)
      expect(page.locator('#available')).to_have_count(0)
      official_fixture[0]['free_tier_status']='PAGINATED_INCOMPLETE'

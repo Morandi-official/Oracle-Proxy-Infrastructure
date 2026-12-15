@@ -1,7 +1,7 @@
 name: Native WireGuard port monitor
 
 on:
-  # Each end-to-end run consumes two non-reusable production addresses.
+  # Both fresh clients require a verified isolated test fixture.
   # Scheduled service checks live in oracle-health.yml.
   workflow_dispatch:
 permissions:
@@ -13,18 +13,40 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  identity:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/native-test-identity.yml
+
+  isolated-ports:
+    needs: identity
+    if: needs.identity.outputs.verified == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify WireGuard port routing with disposable network namespaces
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y wireguard-tools ipset iproute2 iptables iperf3
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT env ORACLE_ADMIN_DISPOSABLE_CI=1 \
+            python3 ops/oracle-project/ci_ingress_isolation.py
+          echo 'Only isolated peers were tested. No production client evidence was published.' >> "$GITHUB_STEP_SUMMARY"
+
   capacity:
+    needs: identity
     if: github.ref == 'refs/heads/main'
     uses: ./.github/workflows/oracle-health.yml
     secrets:
       ORACLE_CI_OPS_KEY: ${{ secrets.ORACLE_CI_OPS_KEY }}
       ORACLE_CI_KNOWN_HOSTS: ${{ secrets.ORACLE_CI_KNOWN_HOSTS }}
     with:
-      needed_addresses: 2
+      needed_addresses: ${{ needs.identity.outputs.verified == 'true' && 2 || 0 }}
 
   windows:
-    needs: capacity
-    if: github.ref == 'refs/heads/main' && needs.capacity.outputs.can_enroll == 'true'
+    needs: [identity, capacity]
+    if: needs.identity.outputs.verified == 'true' && needs.capacity.outputs.can_enroll == 'true'
     runs-on: windows-2022
     timeout-minutes: 15
     environment:
@@ -73,8 +95,8 @@ jobs:
         run: python ops/port-monitor/publish.py windows monitor-result.txt
 
   android:
-    needs: capacity
-    if: github.ref == 'refs/heads/main' && needs.capacity.outputs.can_enroll == 'true'
+    needs: [identity, capacity]
+    if: needs.identity.outputs.verified == 'true' && needs.capacity.outputs.can_enroll == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment:

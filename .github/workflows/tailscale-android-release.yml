@@ -83,10 +83,26 @@ jobs:
     needs: build-signed
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    environment: windows-client-acceptance
+    environment:
+      name: windows-client-acceptance
+      deployment: false
     outputs:
       artifact: ${{ steps.metrics.outputs.artifact }}
     steps:
+      # The protected Environment must explicitly identify the dedicated Tailscale
+      # test account. Check the login before any step receives its password.
+      - name: Verify dedicated Tailscale account
+        id: test-login
+        shell: bash
+        env:
+          ACCOUNT: ${{ secrets.ORACLE_CLIENT_ACCEPTANCE_USERNAME }}
+          APPROVED: ${{ vars.ORACLE_TAILSCALE_TEST_USERNAME }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$ACCOUNT" =~ ^ci-(tailscale|native)-[a-z0-9][a-z0-9-]{0,40}$ || "$ACCOUNT" != "$APPROVED" ]]; then
+            echo "::error::A verified Tailscale test login is required. No production login attempted."
+            exit 1
+          fi
       - uses: actions/checkout@v4
         with:
           persist-credentials: false

@@ -4,14 +4,22 @@ on:
     paths: ['ops/windows-throughput/**', '.github/workflows/windows-throughput-review.yml']
   push:
     branches: [main]
-    paths: ['ops/windows-throughput/**', '.github/workflows/windows-throughput-review.yml']
+    paths: ['ops/windows-throughput/**']
 permissions:
   contents: read
   actions: read
 jobs:
+  identity:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/native-test-identity.yml
+
   sample:
+    needs: identity
+    if: "!cancelled() && (github.event_name == 'pull_request' || needs.identity.result == 'success')"
     runs-on: windows-2022
-    environment: ${{ github.event_name == 'push' && 'windows-client-acceptance' || 'windows-product-build' }}
+    environment:
+      name: ${{ needs.identity.outputs.verified == 'true' && 'windows-client-acceptance' || 'windows-product-build' }}
+      deployment: false
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
@@ -23,14 +31,14 @@ jobs:
       - name: Build the non-shipped download diagnostic
         run: dotnet build ops/windows-throughput/WindowsThroughput.csproj -c Release
       - uses: actions/download-artifact@v4
-        if: github.event_name == 'push'
+        if: needs.identity.outputs.verified == 'true'
         with:
           github-token: ${{ github.token }}
           run-id: 45615984671
           name: Proxy-WireGuard-0.1.0-win-x64-unsigned-acceptance-candidate
           path: dist/wg010-evidence
       - name: Measure the accepted Windows bundle against the production endpoint
-        if: github.event_name == 'push'
+        if: needs.identity.outputs.verified == 'true'
         shell: pwsh
         env:
           ORACLE_CLIENT_ACCEPTANCE_USERNAME: ${{ secrets.ORACLE_CLIENT_ACCEPTANCE_USERNAME }}

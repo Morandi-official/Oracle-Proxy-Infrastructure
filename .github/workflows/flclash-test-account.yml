@@ -21,7 +21,7 @@ jobs:
       ORACLE_CI_OPS_KEY: ${{ secrets.ORACLE_CI_OPS_KEY }}
       ORACLE_CI_KNOWN_HOSTS: ${{ secrets.ORACLE_CI_KNOWN_HOSTS }}
     with:
-      needed_addresses: 1
+      needed_addresses: ${{ inputs.operation == 'provision' && 1 || 0 }}
 
   binding:
     needs: capacity

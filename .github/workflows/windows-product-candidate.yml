@@ -8,8 +8,13 @@ on:
 permissions:
   contents: read
 jobs:
-  capacity:
+  identity:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/native-test-identity.yml
+
+  capacity:
+    needs: identity
+    if: needs.identity.outputs.verified == 'true'
     uses: ./.github/workflows/oracle-health.yml
     secrets:
       ORACLE_CI_OPS_KEY: ${{ secrets.ORACLE_CI_OPS_KEY }}
@@ -18,21 +23,24 @@ jobs:
       needed_addresses: 1
 
   build-candidate:
-    needs: capacity
-    if: "!cancelled() && (github.event_name == 'pull_request' || needs.capacity.result == 'success')"
+    needs: [identity, capacity]
+    if: >-
+      !cancelled() && (github.event_name == 'pull_request' ||
+      (needs.identity.result == 'success' &&
+      (needs.identity.outputs.verified == 'false' || needs.capacity.result == 'success')))
     runs-on: windows-2022
     env:
       ORACLE_ACCEPTANCE_SCOPE: endpoint-migration
     timeout-minutes: 35
     environment:
       deployment: false
-      name: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.capacity.outputs.can_enroll == 'true' && 'windows-client-acceptance' || 'windows-product-build' }}
+      name: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.identity.outputs.verified == 'true' && needs.capacity.outputs.can_enroll == 'true' && 'windows-client-acceptance' || 'windows-product-build' }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Check dedicated acceptance credential presence before building
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.capacity.outputs.can_enroll == 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.identity.outputs.verified == 'true' && needs.capacity.outputs.can_enroll == 'true'
         shell: pwsh
         env:
           ORACLE_CLIENT_ACCEPTANCE_USERNAME: ${{ secrets.ORACLE_CLIENT_ACCEPTANCE_USERNAME }}
@@ -215,11 +223,11 @@ jobs:
         if: github.event_name == 'push' && needs.capacity.outputs.can_enroll != 'true'
         shell: pwsh
         run: |
-          Write-Warning 'Oracle enrollment unavailable. Offline checks only. Release artifacts withheld.'
+          Write-Warning 'No approved native fixture or insufficient capacity. Offline checks only. Release artifacts withheld.'
           'Oracle acceptance did not run. This build cannot be published.' >> $env:GITHUB_STEP_SUMMARY
       - name: Main-only real Oracle exit and account linkage acceptance
         id: oracle-acceptance
-        if: success() && needs.capacity.outputs.can_enroll == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: success() && needs.identity.outputs.verified == 'true' && needs.capacity.outputs.can_enroll == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: pwsh
         timeout-minutes: 12
         env:

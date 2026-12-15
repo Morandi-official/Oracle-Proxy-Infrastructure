@@ -1088,23 +1088,6 @@ print('UDP_SAVED_REPORT_READBACK='+json.dumps(data,sort_keys=True))
     elif operation == 'install-runtime': install_runtime()
     elif operation == 'configure':
         body = sys.stdin.buffer.read(4097)
-        review = re.fullmatch(rb'ci-monitor-review-v1 ([0-9a-f]{40}) ([0-9a-f]{64})\n', body)
-        if review and review[1].decode('ascii') == revision:
-            run([sys.executable, '-I', '-B', str(Path(__file__).with_name('monitor_reservations.py')), revision],
-                input=review[2])
-            return
-        archive = re.fullmatch(rb'ci-monitor-archive-v1 ([0-9a-f]{40}) ([0-9a-f]{64}) ([0-9a-f]{64})\n', body)
-        if archive and archive[1].decode('ascii') == revision:
-            run([sys.executable, '-I', '-B', str(Path(__file__).with_name('monitor_reservations.py')), revision,
-                 archive[3].decode('ascii')], input=archive[2])
-            return
-        pool = re.fullmatch(rb'ci-retired-pool-v1 ([0-9a-f]{40}) ([0-9a-f]{64})(?: ([0-9a-f]{64}))?\n', body)
-        if pool and pool[1].decode('ascii') == revision:
-            args = [sys.executable, '-I', '-B', str(Path(__file__).with_name('retired_pool.py')), revision]
-            if pool[3]:
-                args.append(pool[3].decode('ascii'))
-            run(args, input=pool[2])
-            return
         configure(body)
     elif operation == 'deploy': deploy(revision)
     elif operation == 'enable-https': enable_https()

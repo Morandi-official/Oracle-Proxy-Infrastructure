@@ -5,7 +5,7 @@ on:
     paths: ['clients/android/**', '.github/workflows/android-client.yml']
   push:
     branches: [main]
-    paths: ['clients/android/**', '.github/workflows/android-client.yml']
+    paths: ['clients/android/**']
   workflow_dispatch:
     inputs:
       production_acceptance:
@@ -117,10 +117,19 @@ jobs:
           android-test-apks/debug/app-debug.apk
           android-test-apks/androidTest/debug/app-debug-androidTest.apk
 
-  signed-release:
+  identity:
     needs: [build, emulator]
     if: >-
-      github.ref == 'refs/heads/main' && (github.event_name == 'push' ||
+      github.ref == 'refs/heads/main' && (needs.build.outputs.publish_on_push == 'true' ||
+      (github.event_name == 'workflow_dispatch' && (inputs.publish || inputs.production_acceptance)))
+    uses: ./.github/workflows/native-test-identity.yml
+    with:
+      require_live: true
+
+  signed-release:
+    needs: [build, emulator, identity]
+    if: >-
+      needs.identity.outputs.verified == 'true' && (needs.build.outputs.publish_on_push == 'true' ||
       (github.event_name == 'workflow_dispatch' && (inputs.publish || inputs.production_acceptance)))
     runs-on: ubuntu-24.04
     timeout-minutes: 18
@@ -244,7 +253,9 @@ jobs:
       latency_met: ${{ steps.production.outputs.latency_met }}
     runs-on: ubuntu-24.04
     timeout-minutes: 22
-    environment: windows-client-acceptance
+    environment:
+      name: windows-client-acceptance
+      deployment: false
     steps:
       - uses: actions/checkout@v4
         with:

@@ -168,8 +168,12 @@ def secret(path, mode, group, size_limit):
     return content(path, size_limit)
 
 
+def certificate_fingerprint():
+    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(content(CERT).decode('ascii'))).hexdigest()
+
+
 def profile_data(public):
-    fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(content(CERT).decode('ascii'))).hexdigest()
+    fingerprint = certificate_fingerprint()
     return {'server': public, 'port': PORT, 'sni': SNI, 'fingerprint': fingerprint}
 
 
@@ -399,7 +403,12 @@ def switch_release(target):
 def upgrade(manifest, revision, stream, private, public):
     # This upgrade only changes the unprivileged executable and resolver
     # timeout. Other revisions or changes to policy require a full rollout.
-    if manifest['revision'] != 'c61f9cde053f45c626fcbc5422c3c90dfbea72f9':
+    resolver_timeouts = {
+        'c61f9cde053f45c626fcbc5422c3c90dfbea72f9': 2,
+        '1738319ae087ebd4c947f4335388be5e98430c86': 1,
+    }
+    previous_timeout = resolver_timeouts.get(manifest['revision'])
+    if previous_timeout is None:
         raise RuntimeError('FLCLASH_RELAY_ROLLBACK_REQUIRED')
     old = RELEASES / manifest['revision']
     root_path(old, stat.S_ISDIR)
@@ -410,7 +419,8 @@ def upgrade(manifest, revision, stream, private, public):
             raise RuntimeError('FLCLASH_RELAY_UNIT_CHANGE_REQUIRES_ROLLBACK')
     resolver = CONFIG / 'resolv.conf'
     previous = content(resolver, 1024)
-    if previous != b'nameserver 1.1.1.1\nnameserver 9.9.9.9\noptions timeout:2 attempts:2\n':
+    expected = f'nameserver 1.1.1.1\nnameserver 9.9.9.9\noptions timeout:{previous_timeout} attempts:2\n'
+    if previous != expected.encode('ascii'):
         raise RuntimeError('FLCLASH_RELAY_RESOLVER_UNVERIFIED')
     release, artifact = staged_release(revision, stream)
     for name in ('policy.py', 'billing.py'):
@@ -422,14 +432,16 @@ def upgrade(manifest, revision, stream, private, public):
     verify_listener(private, group, old)
     verify_profile(public)
     try:
-        atomic(resolver, previous.replace(b'timeout:2', b'timeout:1'), 0o644)
+        if previous_timeout != 1:
+            atomic(resolver, previous.replace(b'timeout:2', b'timeout:1'), 0o644)
         switch_release(release)
         command('systemctl', 'restart', RELAY, timeout=25)
         verify_listener(private, group, release)
         verify_profile(public)
         save_json(MANIFEST, dict(manifest, revision=revision, artifact=artifact), 0o600)
     except BaseException:
-        atomic(resolver, previous, 0o644)
+        if previous_timeout != 1:
+            atomic(resolver, previous, 0o644)
         switch_release(old)
         command('systemctl', 'restart', RELAY, timeout=25)
         verify_listener(private, group, old)
@@ -437,6 +449,8 @@ def upgrade(manifest, revision, stream, private, public):
         print('FLCLASH_RELAY_PREVIOUS=RESTORED', flush=True)
         raise
     print('FLCLASH_RELAY_APPLY=UPGRADED', flush=True)
+    if previous_timeout == 1:
+        return
     try:
         origin_control()
     except (OSError, KeyError, ValueError, subprocess.SubprocessError):
@@ -556,6 +570,8 @@ def main(args):
         for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
             signal.signal(sig, interrupted)
         apply(revision, sys.stdin.buffer)
+        # Public leaf fingerprint for the external QUIC check over pinned SSH.
+        print('FLCLASH_PUBLIC_PIN=' + certificate_fingerprint(), flush=True)
     else:
         manifest = active_manifest()
         if manifest is not None:

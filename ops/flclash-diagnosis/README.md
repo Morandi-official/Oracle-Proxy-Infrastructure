@@ -2,6 +2,22 @@
 
 Android 与 Windows 的 [v0.9.5](https://github.com/concord-net/FlClash/tree/deba70d80d2af509171f9c6465de9d14719f0399) 使用同一个 [Clash.Meta 提交](https://github.com/chen08209/Clash.Meta/tree/fea29264f541cba170bb8b7dda84697aa1dbcc3b)。应用构建配置标记内核版本为 v1.19.34，构建时开启 `with_gvisor`。历史 v0.8.96 的 APK、Windows 和内核实验仅代表该版本。
 
+## 单链接与断线恢复
+
+管理后台只提供一个订阅链接。新 `auto-link` 和两个历史链接使用不同的凭据。旧链接仅能读取原来的协议，切换时要在原设备上重新复制一次，不能给旧链接追加参数取得另一种协议的密钥。保留历史测速策略仅用于旧链接兼容与对照测试。
+
+在 v0.9.5 内核的 Linux 回环测试中，使用真实 Hysteria2 与 WireGuard 测试对端、受控 TLS 健康检查和新建的 HTTP 请求。停止转发 Hysteria2 报文后约 16.8 秒观察到 WireGuard 响应，恢复后约 12.6 秒观察到 Hysteria2 响应。两路同时中断时请求失败，测试用的直连服务没有收到流量。该测试未开启系统 TUN，不代表用户所在地的切换时间。
+
+Hysteria2 v2.7.1 默认只在流量回调拒绝时关闭 QUIC。空闲会话的策略复查失败后，服务端之前只关闭数据流，保活仍可使客户端持续复用失效连接。发布流程校验模块版本和源文件摘要，在隔离的依赖副本中注册关闭当前会话的回调。新连接仍须重新认证，失败时不放行。发布前可在 `ops/flclash-relay` 运行以下回归测试。
+
+```bash
+workdir=$(mktemp -d)
+python3 -B session_overlay.py "$workdir/patch"
+GOFLAGS="-modfile=$workdir/patch/relay.mod -tags=relay_close" go test -mod=readonly -race -count=1 ./...
+```
+
+发布后从外部验证 UDP 8443 的 QUIC 握手与证书指纹，并通过管理站点确认单一入口和可用配置数量。检查不提取现有设备凭据，也不代表用户线路的端到端测试。
+
 ## 复核配置链接
 
 在项目根目录运行，使用 Go 1.26.4、Python 3.12 和已装好 `server/admin-oracle/requirements.txt` 的虚拟环境。全程使用临时账号和合成密钥，无需 Oracle 凭据。
@@ -21,7 +37,7 @@ git -C "$lab/core" checkout --detach FETCH_HEAD
 (cd ops/flclash-relay && go test -race -mod=readonly ./... && python -B -m unittest test_policy)
 ```
 
-测试通过 HTTP 视图签发同一设备的订阅，分别模拟两端默认 User-Agent，使用未经修改的内核执行 `-t` 检查。覆盖普通 WireGuard、指定分流及备用端口、普通 Hysteria2、高速、移动和双向自适应六种组合。检查还覆盖令牌隔离、已限速账号拒绝、设备名额与撤销。使用说明和恢复原策略的方法见[账号管理](../../server/admin-oracle/ACCOUNT_MANAGEMENT.md#flclash-udp-配置)。
+测试通过 HTTP 视图签发同一设备的订阅，分别模拟两端默认 User-Agent，使用未经修改的内核执行 `-t` 检查。覆盖自动订阅及六种历史配置组合。检查还覆盖令牌隔离、已限速账号拒绝、设备名额与撤销。使用说明和恢复原策略的方法见[账号管理](../../server/admin-oracle/ACCOUNT_MANAGEMENT.md#flclash-udp-配置)。
 
 ## 云端回环对照
 
@@ -59,4 +75,4 @@ WireGuard 使用 `windows-stock/origin` 的临时对端和 HTTP 服务，上传 
 
 ## 发布范围
 
-`flclash-hysteria2-release.yml` 在部署前构建 v0.9.5 内核，验证代理、计费及拒绝无效凭据。仅从已知版本 `c61f9cd` 升级且策略、计费、服务单元和旧二进制均通过校验时，可只重启中继。监听校验失败会恢复旧中继和 DNS 设置。切换可能中断已有 Hysteria2 会话。升级后用 48 MiB 固定 HTTPS 传输检查 Oracle 至伦敦测速站的直连吞吐。直连成绩不包含客户端到 Oracle 的链路。其他版本仍需按完整发布步骤操作。
+`flclash-hysteria2-release.yml` 在部署前构建 v0.9.5 内核，验证代理、计费及拒绝无效凭据。仅从已知版本 `c61f9cd` 或 `1738319` 升级且策略、计费、服务单元和旧二进制均通过校验时，可只重启中继。监听校验失败会恢复旧中继和 DNS 设置。切换可能中断已有 Hysteria2 会话。从 `c61f9cd` 升级后用 48 MiB 固定 HTTPS 传输检查 Oracle 至伦敦测速站的直连吞吐。直连成绩不包含客户端到 Oracle 的链路。其他版本仍需按完整发布步骤操作。

@@ -52,6 +52,17 @@ class RelayUpgrade(unittest.TestCase):
         self.assertIn('timeout:1', self.resolver.read_text())
         self.restart.assert_called_once_with('systemctl', 'restart', relay.RELAY, timeout=25)
 
+    def test_session_recovery_upgrade_keeps_current_resolver(self):
+        self.manifest['revision'] = '1738319ae087ebd4c947f4335388be5e98430c86'
+        self.current.unlink()
+        self.old = self.old.rename(self.old.parent / self.manifest['revision'])
+        self.current.symlink_to(self.old)
+        self.resolver.write_bytes(self.resolver.read_bytes().replace(b'timeout:2', b'timeout:1'))
+        self.upgrade()
+        self.assertEqual(self.current.resolve(), self.new)
+        self.assertIn('timeout:1', self.resolver.read_text())
+        relay.origin_control.assert_not_called()
+
     def test_restores_on_unhealthy_listener(self):
         self.listener.side_effect = [None, RuntimeError('offline'), None]
         with self.assertRaisesRegex(RuntimeError, 'offline'):

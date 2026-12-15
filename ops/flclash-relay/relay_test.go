@@ -59,6 +59,12 @@ func TestPolicyDeniesIdleSessionWhenBrokerFails(t *testing.T) {
 	if ok, _ := policy.Authenticate(nil, "fixture", 0); !ok || !policy.LogTraffic(testID, 17, 5) {
 		t.Fatal("initial usage rejected")
 	}
+	disconnected := make(chan struct{})
+	policy.OnSessionDenied(testID, func() {
+		// The transport can report the disconnect before shutdown settles.
+		policy.LogOnlineState(testID, false)
+		close(disconnected)
+	})
 	select {
 	case request := <-closed:
 		if request.RX != 17 || request.TX != 5 || policy.LogTraffic(testID, 1, 1) {
@@ -66,6 +72,11 @@ func TestPolicyDeniesIdleSessionWhenBrokerFails(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("idle session was not revoked")
+	}
+	select {
+	case <-disconnected:
+	case <-time.After(time.Second):
+		t.Fatal("idle session was denied but its transport remained open")
 	}
 }
 

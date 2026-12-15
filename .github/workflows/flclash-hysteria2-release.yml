@@ -48,7 +48,9 @@ jobs:
           GOTOOLCHAIN: local
         run: |
           set -euo pipefail
-          go test -mod=readonly ./...
+          python3 -B session_overlay.py "$RUNNER_TEMP/flclash-relay-patch"
+          export GOFLAGS="-modfile=$RUNNER_TEMP/flclash-relay-patch/relay.mod -tags=relay_close"
+          go test -mod=readonly -count=1 ./...
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -p 'test_policy.py'
           go build -mod=readonly -trimpath -o "$RUNNER_TEMP/flclash-relay-amd64" .
           GOOS=linux GOARCH=arm64 go build -mod=readonly -trimpath -o "$RUNNER_TEMP/flclash-relay-arm64" .
@@ -94,7 +96,11 @@ jobs:
             -o ConnectTimeout=12 -o ServerAliveInterval=5 -o ServerAliveCountMax=4
             -o HostKeyAlias=152.67.156.100)
           source ops/network/select_ssh_endpoint.sh
-          select_proxy_ssh_endpoint oracle-project-ci "logs $GITHUB_SHA" "${ssh_cmd[@]}"
+          for attempt in 1 2 3; do
+            if select_proxy_ssh_endpoint oracle-project-ci "logs $GITHUB_SHA" "${ssh_cmd[@]}"; then break; fi
+            if [[ "$attempt" == 3 ]]; then exit 2; fi
+            sleep 8
+          done
           ssh_cmd+=("$PROXY_SSH_TARGET")
           if [[ "$RELEASE_OPERATION" == rollback ]]; then
             "${ssh_cmd[@]}" "rollback $GITHUB_SHA" </dev/null
@@ -112,7 +118,16 @@ jobs:
             fi
             exit 1
           fi
-      - name: Confirm the new option is visible on eligible production profiles
+          sed -n 's/^FLCLASH_PUBLIC_PIN=//p' "$credentials_dir/relay.log" > "$RUNNER_TEMP/flclash-public-pin"
+      - name: Check the public QUIC handshake against the installed certificate
+        if: inputs.operation == 'deploy'
+        working-directory: ops/flclash-relay
+        run: |
+          export FLCLASH_PUBLIC_PIN="$(cat "$RUNNER_TEMP/flclash-public-pin")"
+          [[ "$FLCLASH_PUBLIC_PIN" =~ ^[0-9a-f]{64}$ ]]
+          export FLCLASH_PUBLIC_IP="$(python3 -c 'import json; print(json.load(open("../network/endpoints.json"))["primary"]["public_ipv4"])')"
+          go test -mod=readonly -count=1 -timeout 35s -run '^TestInstalledPublicQUIC$' -v .
+      - name: Check the production subscription UI and profile availability
         if: inputs.operation == 'deploy'
         env:
           ADMIN_LOCAL_ACCEPTANCE_USERNAME: ${{ secrets.ORACLE_ADMIN_LOCAL_USERNAME }}
@@ -120,7 +135,12 @@ jobs:
         run: |
           PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=ops/flclash-diagnosis python3 - <<'PY'
           from issued_profile import Admin
-          profiles = Admin().api('/api/flclash')['profiles']
+          admin = Admin()
+          script = admin.request('/app.js')
+          if b"action:'auto-link'" not in script or b"addHysteria2Actions" in script:
+              raise SystemExit('PRODUCTION_SINGLE_SUBSCRIPTION_UI_MISMATCH')
+          print('PRODUCTION_SINGLE_SUBSCRIPTION_UI=PASS')
+          profiles = admin.api('/api/flclash')['profiles']
           available = sum(row.get('hysteria2_available') is True for row in profiles)
           print(f'PRODUCTION_HYSTERIA2_AVAILABLE_PROFILES={available}')
           if not available:

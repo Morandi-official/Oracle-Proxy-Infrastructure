@@ -101,14 +101,15 @@ type relayPolicy struct {
 }
 
 type relaySession struct {
-	mu      sync.Mutex
-	id      string
-	rx, tx  uint64
-	pending uint64
-	last    time.Time
-	denied  bool
-	done    chan struct{}
-	streams map[server.HyStream]struct{}
+	mu         sync.Mutex
+	id         string
+	rx, tx     uint64
+	pending    uint64
+	last       time.Time
+	denied     bool
+	disconnect func()
+	done       chan struct{}
+	streams    map[server.HyStream]struct{}
 }
 
 func newRelayPolicy(call policyCall) *relayPolicy {
@@ -263,6 +264,23 @@ func (p *relayPolicy) UntraceStream(stream server.HyStream) {
 	}
 }
 
+// OnSessionDenied is registered by the pinned HY2 server at authentication.
+// Closing only the TCP streams leaves a keepalive connection offering a stale
+// session ID forever. A fresh connection must pass ordinary authentication.
+func (p *relayPolicy) OnSessionDenied(id string, disconnect func()) {
+	if s := p.session(id); s != nil {
+		s.mu.Lock()
+		if !s.denied {
+			s.disconnect = disconnect
+			s.mu.Unlock()
+			return
+		}
+		s.mu.Unlock()
+	}
+	// Revocation raced registration. Never wait on QUIC under a policy lock.
+	go disconnect()
+}
+
 func (p *relayPolicy) LogOnlineState(id string, online bool) {
 	if !online {
 		p.finish(id)
@@ -287,9 +305,15 @@ func (p *relayPolicy) finish(id string) {
 		return
 	}
 	s.mu.Lock()
+	denied, disconnect := s.denied, s.disconnect
 	p.deny(s)
 	close(s.done)
 	s.mu.Unlock()
+	if denied && disconnect != nil {
+		// Closing the transport can re-enter LogOnlineState(false). Do not
+		// delay the final usage report or hold either mutex while closing it.
+		go disconnect()
+	}
 	p.flushClose(s)
 	<-p.permits
 	p.work.Done()

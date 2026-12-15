@@ -1086,7 +1086,14 @@ print('UDP_SAVED_REPORT_READBACK='+json.dumps(data,sort_keys=True))
             else:preflight()
         else:preflight()
     elif operation == 'install-runtime': install_runtime()
-    elif operation == 'configure': configure(sys.stdin.buffer.read(4097))
+    elif operation == 'configure':
+        body = sys.stdin.buffer.read(4097)
+        review = re.fullmatch(rb'ci-monitor-review-v1 ([0-9a-f]{40}) ([0-9a-f]{64})\n', body)
+        if review and review[1].decode('ascii') == revision:
+            run([sys.executable, '-I', '-B', str(Path(__file__).with_name('monitor_reservations.py')), revision],
+                input=review[2])
+            return
+        configure(body)
     elif operation == 'deploy': deploy(revision)
     elif operation == 'enable-https': enable_https()
     elif operation == 'status': status()

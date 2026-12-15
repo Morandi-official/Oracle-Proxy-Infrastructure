@@ -491,6 +491,38 @@ def apply(revision, stream):
     print('FLCLASH_RELAY_APPLY=ACTIVE', flush=True)
 
 
+def check_access(lab):
+    """Aggregate readiness only. No device keys, identities, usage, or destinations."""
+    state = lab.control_state()
+    fresh = not state.get('error') and 0 <= time.time() - state['observed_at'] <= 20
+    print('FLCLASH_CONTROL_FRESH=' + str(int(fresh)), flush=True)
+    print('FLCLASH_BUDGET_BLOCKED=' + str(int(state['budget']['guard_blocked'])), flush=True)
+    users = {user['id']: user for user in state['users'] if user['status'] == 'active'}
+    candidates = leased = 0
+    for peer in state['peers']:
+        user = users.get(peer['user_id'])
+        if (not user or not peer.get('present') or peer.get('revoked') or not peer.get('managed')
+                or user.get('ingress', {}).get('access', 'primary') not in ('primary', 'both')
+                or any((user.get('rate') or {}).values())):
+            continue
+        addresses = [ipaddress.ip_interface(raw) for raw in peer['allowed_ips']]
+        ipv4 = [str(addr.ip) for addr in addresses if addr.version == 4 and addr.network.prefixlen == 32]
+        if len(ipv4) != 1:
+            continue
+        candidates += 1
+        if all(lab.run(['ipset', 'test', name, ipv4[0]], accepted=(0, 1)).returncode == 0
+               for name in ('OPXOK4', 'OPXALL4')):
+            leased += 1
+        if candidates == 32:
+            break
+    print(f'FLCLASH_POLICY_SAMPLE={leased}/{candidates}', flush=True)
+    for unit, label in ((RELAY, 'RELAY'), (POLICY, 'POLICY')):
+        restarts = properties(unit, 'NRestarts')['NRestarts']
+        print(f'FLCLASH_{label}_RESTARTS={int(restarts)}', flush=True)
+    command('openssl', 'x509', '-in', str(CERT), '-noout', '-checkend', '86400')
+    print('FLCLASH_CERT_VALID_24H=PASS', flush=True)
+
+
 def main(args):
     if (os.geteuid() != 0 or platform.machine() != 'aarch64' or len(args) != 2
             or args[0] not in ('inspect', 'apply', 'rollback') or not re.fullmatch(r'[a-f0-9]{40}', args[1])):
@@ -515,6 +547,8 @@ def main(args):
         capacity = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(capacity)
         print('FLCLASH_FREE_IPV4=' + str(capacity.inspect_capacity()['free_ipv4']), flush=True)
+        if status == 'ACTIVE':
+            check_access(capacity)
     elif action == 'apply':
         def interrupted(_signum, _frame):
             raise InterruptedError('FLCLASH_RELAY_INSTALL_INTERRUPTED')

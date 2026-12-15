@@ -19,7 +19,7 @@ from django.utils import timezone
 from django.utils.cache import patch_vary_headers
 from django.views.decorators.http import require_GET, require_POST
 from . import client_api, control, endpoint_config
-from .flclash_hysteria2 import render_hysteria2
+from .flclash_hysteria2 import render_hysteria2, with_relay_fallback
 from .models import Audit, ClientAccount, FlClashProfile
 from .transports import transport_address, ipv6_info
 
@@ -124,6 +124,13 @@ def relay_allowed(peer, user):
 def transport_secret(key, purpose, value):
     digest = hmac.digest(key, purpose + b'\0' + value.encode('ascii'), 'sha256')
     return base64.urlsafe_b64encode(digest).decode('ascii').rstrip('=')
+
+
+def automatic_token(row):
+    # The combined subscription is an independent capability. Neither old
+    # bearer may be upgraded by changing its URL, even when the relay is down.
+    return transport_secret(settings.SECRET_KEY.encode(), b'flclash-auto-link/v1',
+                            str(row.pk) + ':' + row.token_hash)
 
 
 def relay_link_token(row, key):
@@ -307,9 +314,11 @@ def action(request,profile_id):
                 row.delete()
                 Audit.objects.create(actor=audit_actor(request),action='flclash.revoked',resource=client_api.fingerprint(row.public_key))
                 return JsonResponse({'deleted':True})
-            if value['action'] not in ('link', 'hysteria2-link'):raise ValueError('INVALID_ACTION')
+            if value['action'] not in ('link', 'hysteria2-link', 'auto-link'):raise ValueError('INVALID_ACTION')
             _, peer, user = active_state(row, audit_actor(request))
-            if value['action'] == 'hysteria2-link':
+            if value['action'] == 'auto-link':
+                token, query = automatic_token(row), '?transport=auto'
+            elif value['action'] == 'hysteria2-link':
                 relay = relay_settings()
                 if relay is None or not relay_allowed(peer, user):
                     return JsonResponse({'error':'HYSTERIA2_UNAVAILABLE'}, status=409)
@@ -318,6 +327,7 @@ def action(request,profile_id):
                 token, query = material(row)['token'], ''
             link=request.build_absolute_uri(f'/api/flclash/import/{row.pk}/{token}/profile.yaml{query}')
             response = JsonResponse({'url':link})
+            response['Cache-Control'] = 'no-store, private'
             response['Referrer-Policy'] = 'no-referrer'
             return response
     except FlClashProfile.DoesNotExist:return JsonResponse({'error':'PROFILE_NOT_FOUND'},status=404)
@@ -333,8 +343,12 @@ def download(request,profile_id,token):
     row=FlClashProfile.objects.select_related('account').filter(pk=profile_id,phase='active').first()
     if not row:return HttpResponse(status=404)
     hysteria2 = request.GET.get('transport') == 'hysteria2'
+    automatic = request.GET.get('transport') == 'auto'
     relay = relay_settings() if hysteria2 else None
-    if hysteria2:
+    if automatic:
+        if not secrets.compare_digest(automatic_token(row).encode(), token.encode()):
+            return HttpResponse(status=404)
+    elif hysteria2:
         if not relay or not secrets.compare_digest(relay_link_token(row, relay[1]).encode(), token.encode()):
             return HttpResponse(status=404)
     elif not secrets.compare_digest(row.token_hash,hashlib.sha256(token.encode()).hexdigest()):
@@ -352,11 +366,19 @@ def download(request,profile_id,token):
         )
         data=configuration(
             row,state,peer,None if hysteria2 else material(row)['private_key'],android_0896=android_0896,
-            cn_direct=request.GET.get('routing') == 'cn-direct',
-            alternate_udp=not hysteria2 and request.GET.get('udp') == '8443',
-            tune_wireguard=not hysteria2 and platform is not None and tuning != 'legacy',
+            cn_direct=not automatic and request.GET.get('routing') == 'cn-direct',
+            alternate_udp=not (automatic or hysteria2) and request.GET.get('udp') == '8443',
+            tune_wireguard=not hysteria2 and platform is not None and (automatic or tuning != 'legacy'),
         )
-        if hysteria2:
+        if automatic:
+            relay = relay_settings() if relay_allowed(peer, user) else None
+            if relay:
+                preferred = user.get('ingress', {}).get('preferred', 'primary')
+                data = with_relay_fallback(
+                    data, **relay[0], password=relay_password(row, relay[1]),
+                    android_0896=android_0896, prefer_backup=preferred == 'backup',
+                )
+        elif hysteria2:
             if not relay_allowed(peer, user):
                 return HttpResponse(status=503)
             pacing = 'balanced' if platform and not android_0896 else 'legacy'
@@ -368,14 +390,15 @@ def download(request,profile_id,token):
                 data, **relay[0], password=relay_password(row, relay[1]),
                 android_0896=android_0896, pacing=pacing,
             )
+        if hysteria2 or automatic:
             # The relay denies connections back into its host. Let FlClash
             # refresh this subscription using the same verified HTTPS origin.
-            data['hosts'][settings.ADMIN_HOST] = relay[0]['server']
+            data['hosts'][settings.ADMIN_HOST] = relay[0]['server'] if relay else transport_address()
             data['rules'].insert(-1, f'DOMAIN,{settings.ADMIN_HOST},DIRECT')
         result=HttpResponse(json.dumps(data,ensure_ascii=False,indent=2)+'\n',content_type='application/yaml; charset=utf-8')
         patch_vary_headers(result, ['User-Agent'])
-        result['Content-Disposition'] = ('attachment; filename="Proxy-Hysteria2.yaml"' if hysteria2
-                                         else 'attachment; filename="Proxy-UDP.yaml"')
+        name = 'Proxy-Auto' if automatic else 'Proxy-Hysteria2' if hysteria2 else 'Proxy-UDP'
+        result['Content-Disposition'] = f'attachment; filename="{name}.yaml"'
         usage=user['usage']
         result['Subscription-Userinfo']=(f"upload={usage['rx']}; download={usage['tx']}; "
                                          f"total={user['quota'] or 0}; expire={user['expires'] or 0}")

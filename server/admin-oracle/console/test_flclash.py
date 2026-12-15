@@ -46,7 +46,8 @@ class FlClashTests(TestCase):
    relay=self.post(f'/api/flclash/{row.pk}',{'action':'hysteria2-link'}).json()['url']
    for platform in ('android','windows'):
     headers={'User-Agent':f'FlClash/v0.9.5 clash-verge Platform/{platform}'}
-    variants={'wireguard':wireguard,'split':wireguard+'?routing=cn-direct&udp=8443',
+    auto=self.post(f'/api/flclash/{row.pk}',{'action':'auto-link'}).json()['url']
+    variants={'auto':auto,'wireguard':wireguard,'split':wireguard+'?routing=cn-direct&udp=8443',
               'hysteria2':relay,'adaptive':relay+'&tuning=adaptive','throughput':relay+'&tuning=throughput',
               'mobile':relay+'&tuning=mobile'}
     for mode,url in variants.items():
@@ -147,6 +148,63 @@ class FlClashTests(TestCase):
   self.assertIn('(DST-PORT,8443)',alternate['rules'][0])
   self.assertEqual(alternate['rules'][-1],default['rules'][0])
   self.assertEqual(json.loads(self.download(url+'?udp=443&routing=direct').content),default)
+ def test_automatic_link_is_scoped_revocable_and_uses_one_device(self):
+  self.create();row=FlClashProfile.objects.get();path=f'/api/flclash/{row.pk}'
+  original=self.link(row.pk)
+  def issue():
+   response=self.post(path,{'action':'auto-link'})
+   self.assertEqual(response.status_code,200)
+   self.assertIn('no-store',response['Cache-Control'])
+   return response.json()['url']
+  url=issue()
+  self.assertTrue(url.endswith('?transport=auto'))
+  self.assertNotIn(original.split('/')[-2],url)
+  self.assertEqual(self.download(original+'?transport=auto').status_code,404)
+  self.assertEqual(self.download(url.split('?')[0]).status_code,404)
+  options={'server':'152.67.156.100','port':8443,'sni':'oracle-flclash-relay.invalid','fingerprint':'a'*64}
+  with patch.object(flclash,'relay_settings',return_value=(options,bytes(range(32)))):
+   old=self.post(path,{'action':'hysteria2-link'}).json()['url']
+   self.assertEqual(self.download(old.replace('=hysteria2','=auto')).status_code,404)
+   self.assertEqual(self.download(url.replace('=auto','=hysteria2')).status_code,404)
+   self.assertEqual(issue(),url)
+   for platform in ('android','windows'):
+    headers={'User-Agent':f'FlClash/v0.9.5 clash-verge Platform/{platform}'}
+    response=Client().get(url,secure=True,headers=headers)
+    self.assertEqual(response.status_code,200)
+    self.assertEqual(response['Subscription-Userinfo'],self.download(original)['Subscription-Userinfo'])
+    self.assertIn('no-store',response['Cache-Control'])
+    data=json.loads(response.content)
+    self.assertEqual(data['rules'],[f'DOMAIN,{flclash.settings.ADMIN_HOST},DIRECT','MATCH,Proxy UDP'])
+    self.assertEqual(data['hosts'][flclash.settings.ADMIN_HOST],options['server'])
+    hy,wg=data['proxies']
+    self.assertEqual([hy['type'],wg['type']],['hysteria2','wireguard'])
+    self.assertEqual([hy['port'],wg['port']],[8443,51820])
+    self.assertFalse(hy['skip-cert-verify'])
+    self.assertEqual(hy['fingerprint'],options['fingerprint'])
+    self.assertFalse({'up','down','private-key'} & hy.keys())
+    self.assertEqual(wg['private-key'],flclash.material(row)['private_key'])
+    self.assertEqual(wg['ip-stack']['congestion-controller'],'bbr')
+    group,=data['proxy-groups']
+    self.assertEqual(group['type'],'fallback')
+    self.assertEqual(group['proxies'],[hy['name'],wg['name']])
+    self.assertEqual(group['empty-fallback'],'REJECT')
+    self.assertFalse(group['lazy'])
+    self.assertEqual(group['interval'],15)
+    self.assertEqual(Client().get(url+'&tuning=throughput&udp=8443&routing=cn-direct',secure=True,headers=headers).content,response.content)
+   self.engine.db.execute('INSERT INTO user_rates VALUES (?,?,?,?)',(self.user['id'],1,10000000,None))
+   limited=json.loads(self.download(url).content)
+   self.assertEqual([node['type'] for node in limited['proxies']],['wireguard'])
+   self.assertNotIn('password',limited['proxies'][0])
+   self.engine.db.execute('DELETE FROM user_rates')
+  with patch.object(flclash,'relay_settings',return_value=None):
+   self.assertEqual(issue(),url)
+   self.assertEqual(json.loads(self.download(url).content),limited)
+  self.assertEqual(self.engine.device_count(self.user['id']),1)
+  self.assertEqual(self.calls.count('peer.enroll'),1)
+  self.engine.db.execute('UPDATE users SET quota=0 WHERE id=?',(self.user['id'],))
+  self.assertEqual(self.download(url).status_code,503)
+  self.assertEqual(self.post(path,{'action':'revoke'}).status_code,200)
+  self.assertEqual(self.download(url).status_code,404)
  def test_hysteria2_issues_an_independent_link_without_a_new_device(self):
   self.create();row=FlClashProfile.objects.get();original=self.link(row.pk)
   path=f'/api/flclash/{row.pk}'

@@ -1,4 +1,4 @@
-"""Render the opt-in stock FlClash Hysteria2 subscription variant."""
+"""Render FlClash Hysteria2 nodes and the automatic subscription."""
 
 from copy import deepcopy
 import ipaddress
@@ -79,4 +79,27 @@ def render_hysteria2(base, *, server, port, sni, password, android_0896=False, f
     result['rules'] = [rule for rule in base['rules'] if rule not in old_carriers]
     if android_0896:
         result['rules'].insert(0, _carrier_rule(node['server'], port))
+    return result
+
+
+def with_relay_fallback(base, *, prefer_backup=False, android_0896=False, **settings):
+    """One device, one policy group. Never fall back to a direct connection."""
+    relay = render_hysteria2(base, android_0896=android_0896, pacing='adaptive', **settings)
+    result = deepcopy(base)
+    nodes = result['proxies']
+    if not nodes or any(node['type'] != 'wireguard' for node in nodes):
+        raise ValueError('INVALID_AUTOMATIC_BASE')
+    if len(nodes) == 1:
+        nodes[0]['name'] = 'WireGuard'
+    primary = relay['proxies'][0]
+    primary['name'] = 'Hysteria2'
+    # Retain the operator's first choice if there is a second authorized ingress.
+    nodes.insert(1 if prefer_backup and len(nodes) > 1 else 0, primary)
+    if android_0896:
+        result['rules'].insert(0, _carrier_rule(primary['server'], primary['port']))
+    result['proxy-groups'] = [{
+        'name': _NODE_NAME, 'type': 'fallback', 'proxies': [node['name'] for node in nodes],
+        'url': 'https://1.1.1.1/cdn-cgi/trace', 'interval': 15, 'timeout': 5000,
+        'lazy': False, 'max-failed-times': 2, 'empty-fallback': 'REJECT',
+    }]
     return result

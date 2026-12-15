@@ -18,20 +18,11 @@ References:
 
 ## FlClash UDP 配置
 
-在管理后台的 **FlClash · 仅 UDP** 中为每台设备生成一份配置。Android 和 Windows 使用 [FlClash v0.9.5](https://github.com/concord-net/FlClash/releases/tag/v0.9.5) 时，保留默认 User-Agent，在客户端通过 URL 导入，选择规则模式并开启 TUN。服务端更新后，在原订阅上执行一次更新即可。Android 和 Windows 各用一份凭据，避免同一 WireGuard 密钥在设备之间反复切换。
+在 **FlClash · 仅 UDP** 找到原设备，点击 **复制订阅链接**。在 Android 或 Windows 的 [FlClash v0.9.5](https://github.com/concord-net/FlClash/releases/tag/v0.9.5) 中通过 URL 导入并启用，使用规则模式和 TUN。迁移时先停止旧配置，再选择新订阅。不要撤销后台设备。新链接同时授权这台设备可用的线路，旧链接保留原有权限，仅刷新旧地址无法获得自动切换。之后直接刷新新订阅即可。下载配置得到同一策略的离线文件，无法自动更新。
 
-| 订阅按钮 | Android v0.9.5 | Windows v0.9.5 |
-| --- | --- | --- |
-| 复制订阅链接 | WireGuard，TCP 上传用 BBR | 同左 |
-| 复制 Hysteria2 订阅 | 上传和下载目标均为 59 Mbps | 同左 |
-| 复制 Hysteria2 高速订阅 | 上传和下载目标均为 72 Mbps | 同左 |
-| 复制 Hysteria2 双向自适应订阅 | 上下行都用 BBR | 同左 |
+默认优先使用双向自适应的 Hysteria2。FlClash 每 15 秒通过两条线路检查连通性，超时为 5 秒。主线路失效时，新请求可改走 WireGuard，主线路恢复后自动优先使用。中断的下载、通话或网页请求可能需要重试。健康检查消耗少量流量。两条线路均依赖 UDP 和同一台 Oracle 服务器，均不可用时不会改用本地网络访问普通网站。管理站域名直接使用 HTTPS 以便更新订阅。
 
-接近 60 Mbps 的线路建议先试普通 Hysteria2。移动网络可用 `&tuning=mobile` 恢复仅上传自适应和下载目标 62 Mbps。无法使用 Hysteria2 时可用原 WireGuard 链接。默认通过实际 UDP 监听端口（通常为 51820）连接，MTU 保留 1280，隧道内并发尝试同一目标的多个地址。有主备入口时保留用户的首选顺序，短时间内连续两次拨号失败可触发额外健康检查。若手动覆盖了 TCP 并发选项，以客户端设置为准。自定义 User-Agent 或通过浏览器下载的离线文件可能只得到通用配置。
-
-只有服务已就绪、账号允许主入口且未设置账号限速时，才可使用独立的 Hysteria2 链接。该协议使用 UDP 8443 和证书指纹校验，允许管理站点域名直连以刷新订阅。两种协议共用设备名额和配额。速率目标用于拥塞控制，实际吞吐取决于线路。传输大文件时网页卡顿可试双向自适应，它可能降低峰值下载速度。稳定宽带可在普通 Hysteria2 链接末尾加 `&tuning=throughput`，双向自适应用 `&tuning=adaptive`。无需新建设备。不要把 WireGuard 凭据用于 Hysteria2。
-
-要对比旧策略，在 v0.9.5 的 WireGuard 链接末尾加 `?tuning=legacy`，或在普通 Hysteria2 链接末尾加 `&tuning=legacy`。已有查询参数时用 `&`，已有 `tuning` 时只替换该值。恢复默认时移除这一参数并刷新。不要把测试链接粘贴到测速网站。
+账号设置限速、只允许备用入口或服务端缺少中继配置时，订阅只提供 WireGuard。标准客户端继续使用隧道内 TCP BBR。设备禁用、到期、撤销或超额后，两条线路都受同一授权和计费策略约束。
 
 链接和文件都是接入凭据，不能公开、写入工单或共用；每台设备单独创建。私钥和链接材料在数据库加密，列表与审计不返回密钥；SECRET_KEY 轮换后需重新签发。撤销会立即停止该设备，已下载配置同样失效，并删除 FlClash 配置数据库行及加密密钥材料。安全策略账本仅保留拒绝旧密钥和历史计费所需记录，不再在 FlClash 列表保留撤销行。创建中断的“待核查”项不会下发配置，可撤销后重建。账号禁用、到期、超额和总量保护沿用服务端策略。
 
@@ -54,4 +45,4 @@ FlClash 页面只选用户并生成配置，不再要求填写设备名或单独
 
 ### FlClash 节点 DNS
 
-WireGuard 节点自身的远程 DNS 与顶层 DNS 均使用 `https://1.1.1.1/dns-query` 和 `https://dns.google/dns-query`。仅设置顶层 DoH 不会覆盖节点 `remote-dns-resolve` 使用的解析器；节点仍走明文 UDP/53 时可能出现数字 IP 可访问、域名全部解析超时并导致本地 502 的情况。DoH 请求仍通过唯一的 WireGuard UDP 出站，TLS 校验保留，不新增 DIRECT 或 HTTPS VPN 备用。旧下载链接会渲染更新后的配置，无需重建密钥或新增名额；本地文件需重新下载/更新。主辅入口与端口策略不变。
+WireGuard 节点自身的远程 DNS 与顶层 DNS 均使用 `https://1.1.1.1/dns-query` 和 `https://dns.google/dns-query`。仅设置顶层 DoH 不会覆盖节点 `remote-dns-resolve` 使用的解析器；节点仍走明文 UDP/53 时可能出现数字 IP 可访问、域名全部解析超时并导致本地 502 的情况。自动订阅中的 DoH 请求通过当前可用线路转发，保留 TLS 校验。

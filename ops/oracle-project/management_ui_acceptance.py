@@ -101,12 +101,12 @@ def main():
       elif path=='/api/flclash/synthetic-profile':
        assert route.request.headers['x-csrftoken']=='synthetic-browser-only-token'
        action=route.request.post_data_json['action']
-       if action=='link':data={'url':'https://management-fixture.invalid/fixture-import/profile.yaml'}
-       elif action=='hysteria2-link':data={'url':'https://management-fixture.invalid/fixture-relay/profile.yaml?transport=hysteria2'}
+       if action=='auto-link':data={'url':'https://management-fixture.invalid/fixture-import/profile.yaml?transport=auto'}
        else:
         assert action=='revoke';engine.dispatch({'operation':'peer.delete','actor':'github:204281968','data':{'public_key':base64.b64encode(bytes([9])*32).decode()}})
         profiles_fixture.clear();data={'deleted':True}
       elif path=='/fixture-import/profile.yaml':
+       assert urlsplit(route.request.url).query=='transport=auto'
        route.fulfill(status=200,headers={'Content-Type':'application/yaml','Content-Disposition':'attachment; filename=Proxy-UDP.yaml'},body=json.dumps({'proxies':[{'type':'wireguard','port':443}],'rules':['MATCH,Proxy UDP']}));return
       elif path=='/api/port-monitor':
        now=int(time.time())
@@ -250,9 +250,10 @@ def main():
      profiles_fixture[0]['hysteria2_available']=True
      page.evaluate("Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{window.copied=text}}})")
      page.evaluate('refreshFlClash()')
-     for label,suffix in [('复制 Hysteria2 订阅',''),('复制 Hysteria2 高速订阅','&tuning=throughput'),('复制 Hysteria2 双向自适应订阅','&tuning=adaptive')]:
-      profile_row.get_by_role('button',name=label,exact=True).click()
-      page.wait_for_function('url => window.copied === url',arg='https://management-fixture.invalid/fixture-relay/profile.yaml?transport=hysteria2'+suffix)
+     expect(profile_row).to_contain_text('自动切换')
+     expect(profile_row.get_by_role('button',name=re.compile('订阅'))).to_have_count(1)
+     profile_row.get_by_role('button',name='复制订阅链接',exact=True).click()
+     page.wait_for_function('url => window.copied === url',arg='https://management-fixture.invalid/fixture-import/profile.yaml?transport=auto')
      assert engine.device_count(user['id'])==3
      profile_row.get_by_role('button',name='撤销',exact=True).click();expect(profile_row).to_have_count(0)
      assert engine.device_count(user['id'])==2

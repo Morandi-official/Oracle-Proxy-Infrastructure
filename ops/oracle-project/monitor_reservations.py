@@ -193,6 +193,41 @@ def eligible(db, jobs, salt, live, now, evidence=web_evidence):
     return result if matching else []
 
 
+def inventory(db):
+    """Count broad historical evidence classes only. Never select rows for release here."""
+    categories = Counter()
+    for row in db.execute('''
+        SELECT d.name, e.machine_name, e.client_version, u.name AS user_name,
+        r.key IS NOT NULL AS revoked, x.key IS NOT NULL AS deleted, d.owned,
+        du.user_id IS NOT NULL AS account_deleted
+        FROM devices d LEFT JOIN device_enrollments e ON d.key=e.key AND d.user_id=e.user_id
+        LEFT JOIN revoked_devices r ON d.key=r.key LEFT JOIN deleted_devices x ON x.key=d.key
+        LEFT JOIN users u ON d.user_id=u.id LEFT JOIN deleted_users du ON du.user_id=u.id
+    '''):
+        name = row['name']
+        if name == 'Android port monitor':
+            category = 'port-monitor'
+        elif re.fullmatch(HOSTED, row['machine_name'] or '', re.I):
+            category = 'hosted'
+        elif name.startswith('Android CI '):
+            category = 'android-ci'
+        elif name.startswith('CI FlClash UDP '):
+            category = 'flclash-probe'
+        elif (row['user_name'] or '').startswith('ci-flclash-'):
+            category = 'ci-subscription'
+        elif row['client_version'] == 'FlClash-UDP-v1':
+            category = 'subscription'
+        elif not row['client_version']:
+            category = 'no-enrollment'
+        elif 'android' in row['client_version']:
+            category = 'other-android'
+        else:
+            category = 'other'
+        state = 'deleted' if row['deleted'] and row['revoked'] else 'revoked' if row['revoked'] else 'live'
+        categories[category+'-'+state] += 1
+    print('CI_MONITOR_INVENTORY=' + json.dumps(dict(categories), sort_keys=True), flush=True)
+
+
 def inspect(salt, revision):
     if (os.geteuid() != 0 or not re.fullmatch('[0-9a-f]{64}', salt)
             or not re.fullmatch('[0-9a-f]{40}', revision)
@@ -205,14 +240,131 @@ def inspect(salt, revision):
     with closing(sqlite3.connect(LEDGER.as_uri()+'?mode=ro', uri=True, timeout=2)) as db:
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA query_only=ON')
+        inventory(db)
         rows = eligible(db, jobs, salt, observation(), int(time.time()))
     print('CI_MONITOR_ELIGIBLE=' + str(len(rows)), flush=True)
+    print('CI_MONITOR_PLAN=' + digest(rows, revision, salt), flush=True)
     return rows
+
+
+def digest(rows, revision, salt):
+    return hashlib.sha256(json.dumps([revision, salt, rows], sort_keys=True).encode()).hexdigest()
+
+
+def backup(db, directory):
+    """Consistent root-only backup including committed changes in WAL."""
+    import tempfile
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise ValueError('UNTRUSTED_CONTROL_DIRECTORY')
+    with tempfile.NamedTemporaryFile(prefix='.before-monitor-archive-', suffix='.sqlite3',
+                                     dir=directory, delete=False) as file:
+        started = time.monotonic()
+
+        def limit(status, remaining, total):
+            if time.monotonic() - started > 15:
+                raise ValueError('BACKUP_TIME_LIMIT')
+
+        with closing(sqlite3.connect(file.name)) as copy:
+            db.backup(copy, pages=256, progress=limit)
+            if copy.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
+                raise ValueError('BACKUP_VALIDATION_FAILED')
+        os.fsync(file.fileno())
+    fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    print('CI_MONITOR_LEDGER_BACKUP=VERIFIED', flush=True)
+
+
+def archive_exact(db, rows, plan, now):
+    """Move retired address bindings atomically. Key tombstones remain authoritative."""
+    if not db.in_transaction or len(rows) != 28 or len({r['key'] for r in rows}) != 28:
+        raise ValueError('EXACT_BATCH_REQUIRED')
+    if [c[1] for c in db.execute('PRAGMA table_info(devices)')] != ['key','user_id','name','addresses','owned']:
+        raise ValueError('UNEXPECTED_DEVICE_SCHEMA')
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND tbl_name IN ('devices','audit')").fetchone():
+        raise ValueError('UNEXPECTED_DEVICE_TRIGGER')
+    # One archived batch only. The table's existence also rejects a repeated operation.
+    db.execute('''CREATE TABLE archived_monitor_devices_v1(
+        key TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL,
+        addresses TEXT NOT NULL, owned INTEGER NOT NULL, archived_at INTEGER NOT NULL,
+        batch TEXT NOT NULL)''')
+    for row in rows:
+        values = tuple(row[field] for field in ('key','user_id','name','addresses','owned'))
+        saved = db.execute('''INSERT INTO archived_monitor_devices_v1
+            SELECT key,user_id,name,addresses,owned,?,? FROM devices
+            WHERE key=? AND user_id=? AND name=? AND addresses=? AND owned=? AND owned=1
+              AND key IN (SELECT key FROM deleted_devices)
+              AND key IN (SELECT key FROM revoked_devices)''', (now,plan,*values))
+        if saved.rowcount != 1:
+            raise ValueError('RETIRED_BINDING_CHANGED')
+        moved = db.execute('''DELETE FROM devices
+            WHERE key=? AND key IN (SELECT key FROM archived_monitor_devices_v1 WHERE batch=?)''',
+                           (row['key'],plan))
+        if moved.rowcount != 1:
+            raise ValueError('RESERVATION_ARCHIVE_FAILED')
+    db.execute('INSERT INTO audit(at,actor,action,resource) VALUES (?,?,?,?)',
+               (now, 'system:maintenance', 'monitor.bindings.archived', plan[:12]))
+    count, = db.execute('''SELECT COUNT(*) FROM archived_monitor_devices_v1 a
+        JOIN deleted_devices d USING(key) JOIN revoked_devices r USING(key)
+        JOIN device_enrollments e ON e.key=a.key AND e.user_id=a.user_id
+        WHERE a.batch=? AND NOT EXISTS (SELECT 1 FROM devices WHERE key=a.key)''', (plan,)).fetchone()
+    if count != 28:
+        raise ValueError('ARCHIVE_POSTCONDITION_FAILED')
+
+
+def health(revision, free):
+    result = subprocess.run([sys.executable, '-I', '-B', str(HERE / 'flclash_relay.py'), 'inspect', revision],
+                            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=45, check=True)
+    report = result.stdout.splitlines()
+    required = ['FLCLASH_CONTROL_FRESH=1','FLCLASH_BUDGET_BLOCKED=0','FLCLASH_POLICY_SAMPLE=7/7',
+                'FLCLASH_RELAY_INSPECT=ACTIVE','FLCLASH_CERT_VALID_24H=PASS',f'FLCLASH_FREE_IPV4={free}',
+                f'FLCLASH_RESERVED_ROWS={253-free}', f'FLCLASH_RETIRED_ROWS={246-free}']
+    if any(report.count(line) != 1 for line in required):
+        raise ValueError('UNEXPECTED_LIVE_STATE')
+    print(f'CI_MONITOR_HEALTH=ACTIVE LEASES=7/7 FREE_IPV4={free}', flush=True)
+
+
+def apply_archive(revision, salt, plan):
+    # This path is opt-in and cannot be reached from a schedule or preflight.
+    if not re.fullmatch('[0-9a-f]{64}', plan):
+        raise ValueError('PLAN_REQUIRED')
+    rows = inspect(salt, revision)
+    if len(rows) != 28 or digest(rows, revision, salt) != plan:
+        raise ValueError('REVIEW_CHANGED')
+    health(revision, 0)
+    with closing(sqlite3.connect(LEDGER.as_uri()+'?mode=rw', uri=True, isolation_level=None, timeout=2)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute('PRAGMA synchronous=FULL')
+        backup(db, LEDGER.parent)
+        # Do not hold a ledger writer lock across a backup or web database access.
+        proof = web_evidence(salt, rows)
+        jobs = json.loads((HERE / 'retired-monitor-jobs.json').read_text())
+        live = observation()
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            now = int(time.time())
+            current = eligible(db, jobs, salt, live, now, lambda *_: proof)
+            if current != rows:
+                raise ValueError('REVIEW_CHANGED_UNDER_LOCK')
+            archive_exact(db, current, plan, now)
+    print('CI_MONITOR_ARCHIVED=28', flush=True)
+    # Observe another complete enforcement cycle. Never roll back unrelated new usage.
+    time.sleep(7)
+    health(revision, 28)
 
 
 if __name__ == '__main__':
     try:
-        inspect(sys.stdin.read(65).strip(), sys.argv[1])
+        salt = sys.stdin.read(65).strip()
+        if len(sys.argv) == 2:
+            inspect(salt, sys.argv[1])
+        elif len(sys.argv) == 3:
+            apply_archive(sys.argv[1], salt, sys.argv[2])
+        else:
+            raise ValueError('INVALID_ARGUMENTS')
     except Exception as exc:
         reason = str(exc) if isinstance(exc, ValueError) and re.fullmatch('[A-Z_]{1,72}', str(exc)) else type(exc).__name__
         sys.exit('CI_MONITOR_REVIEW_BLOCKED=' + reason)

@@ -1,6 +1,12 @@
 name: Review retired native monitor reservations
 on:
   workflow_dispatch:
+    inputs:
+      operation:
+        type: choice
+        options: [review, archive-28-retired-probes]
+        default: review
+        required: true
 permissions:
   contents: read
 concurrency:
@@ -32,6 +38,7 @@ jobs:
     outputs:
       digest: ${{ steps.probe.outputs.digest }}
       count: ${{ steps.probe.outputs.count }}
+      plan: ${{ steps.probe.outputs.plan }}
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -48,23 +55,12 @@ jobs:
           CI_KEY: ${{ secrets.ORACLE_CI_OPS_KEY }}
           KNOWN_HOSTS: ${{ secrets.ORACLE_CI_KNOWN_HOSTS }}
         run: |
-          set -euo pipefail
-          [[ -n "$CI_KEY" && -n "$KNOWN_HOSTS" && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
-          python3 -B ops/oracle-project/inspect_readiness.py --check-request
-          umask 077
-          d=$(mktemp -d "$RUNNER_TEMP/ci-ledger-XXXXXX")
-          trap 'rm -rf -- "$d"' EXIT
-          printf '%s\n' "$CI_KEY" > "$d/key"
-          printf '%s\n' "$KNOWN_HOSTS" > "$d/known_hosts"
-          unset CI_KEY KNOWN_HOSTS
-          ssh_cmd=(ssh -T -i "$d/key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes
-            -o "UserKnownHostsFile=$d/known_hosts" -o ConnectTimeout=12 -o HostKeyAlias=152.67.156.100)
-          source ops/network/select_ssh_endpoint.sh
-          select_project_endpoint "$GITHUB_SHA" "${ssh_cmd[@]}"
+          source ops/network/monitor_ssh.sh
           python3 -c 'import os,hashlib; print("ci-monitor-review-v1",os.environ["GITHUB_SHA"],hashlib.sha256(os.environ["GITHUB_RUN_ID"].encode()).hexdigest())' |
             "${ssh_cmd[@]}" "$PROXY_SSH_TARGET" "configure $GITHUB_SHA" > "$d/report"
           grep -Eq '^CI_MONITOR_ELIGIBLE=[0-9]{1,2}$' "$d/report"
-          grep -E '^CI_MONITOR_(ELIGIBLE|REVIEW)=' "$d/report"
+          grep -E '^CI_MONITOR_(ELIGIBLE|REVIEW|INVENTORY)=' "$d/report"
+          sed -n -E 's/^CI_MONITOR_PLAN=([0-9a-f]{64})$/plan=\1/p' "$d/report" >> "$GITHUB_OUTPUT"
           sed -n -E 's/^CI_MONITOR_ACCOUNT_CHECK=([0-9a-f]{64})$/digest=\1/p; s/^CI_MONITOR_ELIGIBLE=([0-9]{1,2})$/count=\1/p' "$d/report" >> "$GITHUB_OUTPUT"
 
   match:
@@ -72,4 +68,36 @@ jobs:
     if: needs.review.outputs.count != '0' && needs.identity.outputs.digest != '' && needs.identity.outputs.digest == needs.review.outputs.digest
     runs-on: ubuntu-24.04
     steps:
-      - run: echo 'Dedicated test account independently verified. No addresses changed.' >> "$GITHUB_STEP_SUMMARY"
+      - run: echo 'Dedicated test account independently verified. Read-only review complete.' >> "$GITHUB_STEP_SUMMARY"
+  blocked:
+    needs: [identity, review]
+    if: inputs.operation == 'archive-28-retired-probes' && (needs.review.outputs.count != '28' || needs.review.outputs.plan == '' || needs.identity.outputs.digest == '' || needs.identity.outputs.digest != needs.review.outputs.digest)
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          echo '::error::The exact 28 verified reservations are unavailable. No change was authorized.'
+          exit 1
+
+  archive:
+    needs: [match, review]
+    if: github.ref == 'refs/heads/main' && inputs.operation == 'archive-28-retired-probes' && needs.match.result == 'success' && needs.review.outputs.count == '28' && needs.review.outputs.plan != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: oracle-ops
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Back up the ledger and archive only the reviewed bindings
+        env:
+          CI_KEY: ${{ secrets.ORACLE_CI_OPS_KEY }}
+          KNOWN_HOSTS: ${{ secrets.ORACLE_CI_KNOWN_HOSTS }}
+          PLAN: ${{ needs.review.outputs.plan }}
+        run: |
+          source ops/network/monitor_ssh.sh
+          [[ "$PLAN" =~ ^[0-9a-f]{64}$ ]]
+          python3 -c 'import os,hashlib; print("ci-monitor-archive-v1",os.environ["GITHUB_SHA"],hashlib.sha256(os.environ["GITHUB_RUN_ID"].encode()).hexdigest(),os.environ["PLAN"])' |
+            "${ssh_cmd[@]}" "$PROXY_SSH_TARGET" "configure $GITHUB_SHA" > "$d/report"
+          grep -Fx 'CI_MONITOR_LEDGER_BACKUP=VERIFIED' "$d/report"
+          grep -Fx 'CI_MONITOR_ARCHIVED=28' "$d/report"
+          grep -Fx 'CI_MONITOR_HEALTH=ACTIVE LEASES=7/7 FREE_IPV4=28' "$d/report"

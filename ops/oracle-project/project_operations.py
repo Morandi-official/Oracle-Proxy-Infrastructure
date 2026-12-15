@@ -1093,6 +1093,11 @@ print('UDP_SAVED_REPORT_READBACK='+json.dumps(data,sort_keys=True))
             run([sys.executable, '-I', '-B', str(Path(__file__).with_name('monitor_reservations.py')), revision],
                 input=review[2])
             return
+        archive = re.fullmatch(rb'ci-monitor-archive-v1 ([0-9a-f]{40}) ([0-9a-f]{64}) ([0-9a-f]{64})\n', body)
+        if archive and archive[1].decode('ascii') == revision:
+            run([sys.executable, '-I', '-B', str(Path(__file__).with_name('monitor_reservations.py')), revision,
+                 archive[3].decode('ascii')], input=archive[2])
+            return
         configure(body)
     elif operation == 'deploy': deploy(revision)
     elif operation == 'enable-https': enable_https()

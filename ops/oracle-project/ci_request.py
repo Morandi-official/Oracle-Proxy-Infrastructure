@@ -13,6 +13,7 @@ def console_only(operation, request):
 OPERATIONS = frozenset(('preflight', 'install-runtime', 'configure', 'deploy', 'enable-https',
                         'status', 'logs', 'start', 'stop', 'restart', 'rollback'))
 REQUEST = 'ops/oracle-project/request.json'
+RELAY_REQUEST = {'operation': 'deploy', 'request_id': 'flclash-hysteria2-rollout'}
 
 
 def parse_request(body):
@@ -55,6 +56,8 @@ if __name__ == '__main__':
     with open(os.environ['GITHUB_OUTPUT'], 'a') as stream:
         stream.write('operation=' + operation + '\n')
         request=json.loads(Path(REQUEST).read_text())
+        inspection = operation == 'preflight' and request == RELAY_REQUEST
+        stream.write('inspection='+str(inspection).lower()+'\n')
         stream.write('enrollment_console='+str(console_only(operation,request)).lower()+'\n')
         stream.write('ci_retirement='+str(is_ci_retirement(operation,request)).lower()+'\n')
         stream.write('transport_probe='+str(operation=='preflight' and request.get('request_id','').startswith('udp-path-check-')).lower()+'\n')

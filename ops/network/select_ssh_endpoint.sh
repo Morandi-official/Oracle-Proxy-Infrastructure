@@ -19,3 +19,20 @@ select_proxy_ssh_endpoint() {
   echo 'NO_CONFIGURED_MANAGEMENT_ENDPOINT' >&2
   return 2
 }
+
+# The Oracle gate independently checks current main and takes a nonblocking
+# lock. Wait out GitHub ref propagation and short lock contention. Never repeat
+# an operation that might provision a device or change production.
+select_project_endpoint() {
+  local revision=$1 delay
+  shift
+  [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || return 2
+  for delay in 0 6 15 30; do
+    if ((delay)); then sleep "$delay"; fi
+    if select_proxy_ssh_endpoint oracle-project-ci "logs $revision" "$@" </dev/null; then
+      return 0
+    fi
+  done
+  echo 'PROJECT_READ_ONLY_PROBE_EXHAUSTED' >&2
+  return 2
+}

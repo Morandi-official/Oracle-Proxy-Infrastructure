@@ -1,0 +1,68 @@
+name: Oracle FlClash read-only health
+on:
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      needed_addresses:
+        type: number
+        default: 0
+      preflight:
+        type: boolean
+        default: false
+    outputs:
+      can_enroll:
+        value: ${{ jobs.inspect.outputs.can_enroll }}
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    environment:
+      name: oracle-ops
+      deployment: false
+    outputs:
+      can_enroll: ${{ steps.check.outputs.can_enroll }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check sealed read-only operation, control freshness, leases and device capacity
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_KEY: ${{ secrets.ORACLE_CI_OPS_KEY }}
+          KNOWN_HOSTS: ${{ secrets.ORACLE_CI_KNOWN_HOSTS }}
+          NEEDED_ADDRESSES: ${{ inputs.needed_addresses || 0 }}
+          INSPECT_MODE: ${{ inputs.preflight && 'preflight' || 'monitor' }}
+        run: bash ops/network/inspect_oracle.sh
+      - name: Verify the public HTTPS login endpoint
+        if: steps.check.outputs.superseded != 'true'
+        run: |
+          code=$(curl --fail --silent --show-error --retry 2 --retry-delay 3 --retry-all-errors \
+            --max-time 12 --connect-timeout 6 -o /dev/null --write-out '%{http_code}' \
+            https://vpn-admin.morandi.dpdns.org/login/)
+          test "$code" = 200
+      - uses: actions/setup-go@v5
+        if: steps.check.outputs.superseded != 'true'
+        with:
+          go-version: '1.26.4'
+          cache-dependency-path: ops/flclash-relay/go.sum
+      - name: Verify the installed relay certificate over public UDP 8443
+        if: steps.check.outputs.superseded != 'true'
+        working-directory: ops/flclash-relay
+        env:
+          FLCLASH_PUBLIC_PIN: ${{ steps.check.outputs.pin }}
+        run: |
+          set -euo pipefail
+          [[ "$FLCLASH_PUBLIC_PIN" =~ ^[0-9a-f]{64}$ ]]
+          FLCLASH_PUBLIC_IP=$(python3 -c 'import json; print(json.load(open("../network/endpoints.json"))["primary"]["public_ipv4"])')
+          export FLCLASH_PUBLIC_IP
+          go test -mod=readonly -count=1 -timeout 35s -run '^TestInstalledPublicQUIC$' -v . | tee "$RUNNER_TEMP/handshake.log"
+          grep -q 'FLCLASH_PUBLIC_QUIC_TLS=PASS' "$RUNNER_TEMP/handshake.log"
+          echo 'HTTPS login and pinned QUIC handshake verified. This check does not test client egress or throughput.' >> "$GITHUB_STEP_SUMMARY"

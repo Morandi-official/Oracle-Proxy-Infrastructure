@@ -124,12 +124,12 @@ def verify_download_variants(url, profile_id, standard):
 
 
 @contextmanager
-def issued_profile(admin, account_id):
+def issued_profile(admin, account_id, *, automatic=False):
     created = admin.api("/api/flclash/create", {"user_id": account_id}, expected=201)["profile"]
     profile_id = str(uuid.UUID(created["id"]))
     path = "/api/flclash/" + profile_id
     try:
-        url = admin.api(path, {"action": "link"})["url"]
+        url = admin.api(path, {"action": "auto-link" if automatic else "link"})["url"]
         yield url, profile_id
     finally:
         if admin.api(path, {"action": "revoke"}).get("deleted") is not True:

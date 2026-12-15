@@ -16,10 +16,19 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  measure:
+  capacity:
     if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/oracle-health.yml
+    with:
+      needed_addresses: 1
+
+  measure:
+    needs: capacity
+    if: github.ref == 'refs/heads/main' && needs.capacity.outputs.can_enroll == 'true'
     runs-on: ubuntu-24.04
-    environment: oracle-ops
+    environment:
+      name: oracle-ops
+      deployment: false
     timeout-minutes: 16
     steps:
       - uses: actions/checkout@v4

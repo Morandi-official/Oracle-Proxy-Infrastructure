@@ -96,11 +96,7 @@ jobs:
             -o ConnectTimeout=12 -o ServerAliveInterval=5 -o ServerAliveCountMax=4
             -o HostKeyAlias=152.67.156.100)
           source ops/network/select_ssh_endpoint.sh
-          for attempt in 1 2 3; do
-            if select_proxy_ssh_endpoint oracle-project-ci "logs $GITHUB_SHA" "${ssh_cmd[@]}"; then break; fi
-            if [[ "$attempt" == 3 ]]; then exit 2; fi
-            sleep 8
-          done
+          select_project_endpoint "$GITHUB_SHA" "${ssh_cmd[@]}"
           ssh_cmd+=("$PROXY_SSH_TARGET")
           if [[ "$RELEASE_OPERATION" == rollback ]]; then
             "${ssh_cmd[@]}" "rollback $GITHUB_SHA" </dev/null

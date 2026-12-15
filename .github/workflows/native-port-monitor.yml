@@ -1,13 +1,9 @@
 name: Native WireGuard port monitor
 
 on:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/native-port-monitor.yml', 'ops/port-monitor/**', 'server/admin-oracle/console/port_monitor.py']
-  schedule:
-    - cron: '7,22,37,52 * * * *'
+  # Each end-to-end run consumes two non-reusable production addresses.
+  # Scheduled service checks live in oracle-health.yml.
   workflow_dispatch:
-
 permissions:
   contents: read
   checks: write
@@ -17,11 +13,20 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  windows:
+  capacity:
     if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/oracle-health.yml
+    with:
+      needed_addresses: 2
+
+  windows:
+    needs: capacity
+    if: github.ref == 'refs/heads/main' && needs.capacity.outputs.can_enroll == 'true'
     runs-on: windows-2022
     timeout-minutes: 15
-    environment: windows-client-acceptance
+    environment:
+      name: windows-client-acceptance
+      deployment: false
     steps:
       - uses: actions/checkout@v4
         with:
@@ -65,10 +70,13 @@ jobs:
         run: python ops/port-monitor/publish.py windows monitor-result.txt
 
   android:
-    if: github.ref == 'refs/heads/main'
+    needs: capacity
+    if: github.ref == 'refs/heads/main' && needs.capacity.outputs.can_enroll == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    environment: windows-client-acceptance
+    environment:
+      name: windows-client-acceptance
+      deployment: false
     steps:
       - uses: actions/checkout@v4
         with:

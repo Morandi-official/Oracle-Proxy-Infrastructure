@@ -2,10 +2,10 @@ name: Oracle self-hosted administrator console checks
 
 on:
   pull_request:
-    paths: ['server/admin-oracle/**', 'ops/oracle-project/**', 'ops/network/**', '.github/workflows/admin-*.yml', '.github/workflows/oracle-project-ops.yml']
+    paths: ['server/admin-oracle/**', 'ops/oracle-project/**', 'ops/network/**', 'ops/flclash-diagnosis/issued*.py', 'ops/flclash-diagnosis/test_issued*.py', '.github/workflows/oracle-health.yml', '.github/workflows/admin-*.yml', '.github/workflows/oracle-project-ops.yml']
   push:
     branches: [main]
-    paths: ['server/admin-oracle/**', 'ops/oracle-project/**', 'ops/network/**', '.github/workflows/admin-*.yml', '.github/workflows/oracle-project-ops.yml']
+    paths: ['server/admin-oracle/**', 'ops/oracle-project/**', 'ops/network/**', 'ops/flclash-diagnosis/issued*.py', 'ops/flclash-diagnosis/test_issued*.py', '.github/workflows/oracle-health.yml', '.github/workflows/admin-*.yml', '.github/workflows/oracle-project-ops.yml']
 
 permissions:
   contents: read
@@ -53,6 +53,7 @@ jobs:
       - run: python manage.py test console --settings config.test_settings --verbosity 2
       - run: python -m unittest discover -s deploy -p 'test_*.py' -v
       - run: python -m unittest discover -s ../../ops/oracle-project -p 'test_*.py' -v
+      - run: python -m unittest discover -s ../../ops/flclash-diagnosis -p 'test_issued*.py' -v
       - run: python -m unittest discover -s control -p 'test_*.py' -v
       - name: Read-only public HTTP3 control on existing UDP443
         if: matrix.python == '3.12' && github.event_name == 'push'

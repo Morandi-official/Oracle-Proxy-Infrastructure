@@ -535,6 +535,7 @@ def check_access(lab):
         print(f'FLCLASH_{label}_RESTARTS={int(restarts)}', flush=True)
     command('openssl', 'x509', '-in', str(CERT), '-noout', '-checkend', '86400')
     print('FLCLASH_CERT_VALID_24H=PASS', flush=True)
+    print('FLCLASH_PUBLIC_PIN=' + certificate_fingerprint(), flush=True)
 
 
 def main(args):
@@ -560,7 +561,11 @@ def main(args):
         spec = importlib.util.spec_from_file_location('capacity', Path(__file__).with_name('flclash_private_relay_lab.py'))
         capacity = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(capacity)
-        print('FLCLASH_FREE_IPV4=' + str(capacity.inspect_capacity()['free_ipv4']), flush=True)
+        available = capacity.inspect_capacity()
+        print('FLCLASH_FREE_IPV4=' + str(available['free_ipv4']), flush=True)
+        print('FLCLASH_RESERVED_ROWS=' + str(available['reserved_device_rows']), flush=True)
+        print('FLCLASH_RETIRED_ROWS=' + str(available['retired_device_rows']), flush=True)
+        print('FLCLASH_IPV4_PREFIXES=' + ','.join(map(str, available['ipv4_prefix_lengths'])), flush=True)
         if status == 'ACTIVE':
             check_access(capacity)
     elif action == 'apply':

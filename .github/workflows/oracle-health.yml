@@ -3,6 +3,11 @@ on:
   schedule:
     - cron: '17,47 * * * *'
   workflow_dispatch:
+    inputs:
+      review_profiles:
+        type: boolean
+        description: Include anonymized FlClash eligibility and group-level handshake indicators
+        default: false
   workflow_call:
     secrets:
       ORACLE_CI_OPS_KEY:
@@ -43,6 +48,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CI_KEY: ${{ secrets.ORACLE_CI_OPS_KEY }}
           KNOWN_HOSTS: ${{ secrets.ORACLE_CI_KNOWN_HOSTS }}
+          PROFILE_REVIEW: ${{ inputs.review_profiles || false }}
           NEEDED_ADDRESSES: ${{ inputs.needed_addresses || 0 }}
           INSPECT_MODE: ${{ inputs.preflight && 'preflight' || 'monitor' }}
         run: bash ops/network/inspect_oracle.sh

@@ -56,3 +56,18 @@ class OracleReadinessTests(unittest.TestCase):
                     check.publish(REPORT.replace('FREE_IPV4=0', f'FREE_IPV4={free}'))
                 self.assertIn('can_enroll='+str(expected).lower(), output.read_text().splitlines())
                 self.assertEqual('Degraded enrollment' in summary.read_text(), not expected)
+
+    def test_profile_review_is_explicit_allowlisted_and_manual_only(self):
+        from flclash_readback import summarize
+        line = summarize(dict(observed_at=123, budget={'guard_blocked':False}, users=[], peers=[]), 123)
+        report = REPORT + '\nFLCLASH_RELAY_REVISION=' + 'c'*40 + '\n' + line
+        for event, enabled in (('schedule','true'), ('push','true'), ('workflow_dispatch','false'),
+                               ('workflow_dispatch','true')):
+            with patch.dict(os.environ, GITHUB_EVENT_NAME=event, PROFILE_REVIEW=enabled), patch('builtins.print') as log:
+                check.validate(report)
+                expected = event == 'workflow_dispatch' and enabled == 'true'
+                self.assertEqual(any(c.args[0]==line for c in log.call_args_list), expected)
+                if expected:
+                    for changed in (report+'\n'+line, report+' unsafe', report.replace('WG_1H=HIDDEN','WG_1H=identifier')):
+                        with self.assertRaises(ValueError):
+                            check.validate(changed)

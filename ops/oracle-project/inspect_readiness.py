@@ -36,6 +36,12 @@ def validate(report, *, require_active=True):
     prefixes = field('FLCLASH_IPV4_PREFIXES', '[0-9]{2}(,[0-9]{2})*')
     if retired > reserved:
         raise ValueError('ORACLE_INVALID_DEVICE_LEDGER')
+    if os.environ.get('PROFILE_REVIEW') == 'true' and os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch':
+        from flclash_readback import FORMAT
+        access = field('FLCLASH_PROFILE_ACCESS', FORMAT)
+        revision = field('FLCLASH_RELAY_REVISION', '[a-f0-9]{40}')
+        print(f'RELAY_REVISION={revision[:12]}')
+        print(f'FLCLASH_PROFILE_ACCESS={access}')
     print(f'PREFIX_LENGTHS={prefixes} RESERVED_ROWS={reserved} RETIRED_ROWS={retired}')
     for service in ('RELAY', 'POLICY'):
         restarts = field('FLCLASH_' + service + '_RESTARTS', '[0-9]{1,10}')

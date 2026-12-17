@@ -508,6 +508,10 @@ def apply(revision, stream):
 def check_access(lab):
     """Aggregate readiness only. No device keys, identities, usage, or destinations."""
     state = lab.control_state()
+    spec = importlib.util.spec_from_file_location('profile_readback', Path(__file__).with_name('flclash_readback.py'))
+    access = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(access)
+    print(access.summarize(state, int(time.time())), flush=True)
     fresh = not state.get('error') and 0 <= time.time() - state['observed_at'] <= 20
     print('FLCLASH_CONTROL_FRESH=' + str(int(fresh)), flush=True)
     print('FLCLASH_BUDGET_BLOCKED=' + str(int(state['budget']['guard_blocked'])), flush=True)
@@ -557,7 +561,7 @@ def main(args):
         else:
             status = 'OCCUPIED' if socket_rows() else 'AVAILABLE'
         print('FLCLASH_RELAY_INSPECT=' + status, flush=True)
-        # Issuing an independent test subscription needs an unused peer address.
+        # Existing subscriptions reuse their binding even at low capacity.
         spec = importlib.util.spec_from_file_location('capacity', Path(__file__).with_name('flclash_private_relay_lab.py'))
         capacity = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(capacity)
@@ -567,6 +571,7 @@ def main(args):
         print('FLCLASH_RETIRED_ROWS=' + str(available['retired_device_rows']), flush=True)
         print('FLCLASH_IPV4_PREFIXES=' + ','.join(map(str, available['ipv4_prefix_lengths'])), flush=True)
         if status == 'ACTIVE':
+            print('FLCLASH_RELAY_REVISION=' + manifest['revision'], flush=True)
             check_access(capacity)
     elif action == 'apply':
         def interrupted(_signum, _frame):

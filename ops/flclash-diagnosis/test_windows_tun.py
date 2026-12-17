@@ -41,7 +41,7 @@ class WindowsTunTests(unittest.TestCase):
             return Mock(**{"poll.side_effect": [None, 0]})
 
         # Both processes reach the test section, then exit before cleanup.
-        with (patch.object(tun, "selected_route", return_value=BASE),
+        with (patch.object(tun, "selected_route", return_value=(BASE, None)),
               patch.object(tun, "mixed_open", return_value=False),
               patch.object(tun.subprocess, "Popen", side_effect=start),
               patch.object(tun, "wait_for_route", return_value=True) as wait,
@@ -112,7 +112,7 @@ class WindowsTunTests(unittest.TestCase):
 
     def test_stale_route_aborts_before_reusing_identity_and_removes_file(self):
         process = Mock(**{"poll.return_value": None})
-        with (patch.object(tun, "selected_route", side_effect=[BASE, [tun.DEVICE, *BASE[1:]]]),
+        with (patch.object(tun, "selected_route", side_effect=[(BASE, None), ([tun.DEVICE, *BASE[1:]], None)]),
               patch.object(tun, "mixed_open", return_value=False),
               patch.object(tun.subprocess, "Popen", return_value=process) as start,
               patch.object(tun, "wait_for_route", return_value=False),
@@ -129,7 +129,7 @@ class WindowsTunTests(unittest.TestCase):
         process.poll.side_effect = [None, 0]
         with (patch.object(tun, "os", Mock(name="windows")) as platform,
               patch.object(tun.signal, "CTRL_BREAK_EVENT", 1, create=True),
-              patch.object(tun, "selected_route", side_effect=[None, BASE, BASE]),
+              patch.object(tun, "selected_route", side_effect=[(None, "NO_ROUTE"), (BASE, None), (BASE, None)]),
               patch.object(tun, "mixed_open", side_effect=[True, False]),
               patch.object(tun.time, "sleep") as delay):
             platform.name = "nt"
@@ -138,13 +138,59 @@ class WindowsTunTests(unittest.TestCase):
         process.terminate.assert_not_called()
         self.assertEqual(delay.call_count, 2)
 
+    def test_baseline_rechecks_route_and_port_after_transient_failures(self):
+        with (patch.object(tun.subprocess, "run", side_effect=[
+                  subprocess.TimeoutExpired("private-test-value", 8),
+                  subprocess.CompletedProcess([], 0, "|".join(BASE)),
+                  subprocess.CompletedProcess([], 0, "|".join(BASE)),
+              ]) as query,
+              patch.object(tun, "mixed_open", side_effect=[True, False]) as port,
+              patch.object(tun.time, "sleep") as sleep,
+              patch("sys.stdout", new_callable=StringIO) as output):
+            self.assertEqual(tun.wait_for_baseline("APP_MIPS_"), BASE)
+        self.assertEqual(query.call_count, 3)
+        self.assertEqual(port.call_count, 2)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(output.getvalue().splitlines(), [
+            "WINDOWS_TUN_APP_MIPS_BASELINE_RETRY=ROUTE_TIMEOUT",
+            "WINDOWS_TUN_APP_MIPS_BASELINE_RETRY=MIXED_PORT_BUSY",
+        ])
+
+    def test_persistent_route_failure_is_bounded_and_redacted(self):
+        for reason, result in (
+            ("ROUTE_TIMEOUT", subprocess.TimeoutExpired("private-test-value", 8)),
+            ("ROUTE_COMMAND", subprocess.CompletedProcess([], 1, "", "private-test-value")),
+            ("NO_ROUTE", subprocess.CompletedProcess([], 2, "")),
+            ("AMBIGUOUS_ROUTE", subprocess.CompletedProcess([], 3, "")),
+            ("INVALID_ROUTE", subprocess.CompletedProcess([], 0, "private-test-value")),
+            ("INVALID_ROUTE", subprocess.CompletedProcess([], 0, "private-test-value\n" + "|".join(BASE))),
+            ("INVALID_ROUTE", subprocess.CompletedProcess([], 0, "Test|4|192.0.2.0/24|192.0.2.1")),
+        ):
+            with (self.subTest(reason=reason),
+                  patch.object(tun.subprocess, "run", side_effect=[result] * 3) as query,
+                  patch.object(tun.subprocess, "Popen") as start, patch.object(tun.time, "sleep") as delay,
+                  patch("sys.stdout", new_callable=StringIO) as output,
+                  self.assertRaisesRegex(RuntimeError, f"^WINDOWS_TUN_BASELINE_{reason}$")):
+                tun.probe_tun("core", PROFILE, EXIT)
+            self.assertEqual(query.call_count, 3)
+            self.assertEqual(delay.call_count, 2)
+            self.assertNotIn("private-test-value", output.getvalue())
+            self.assertNotIn("192.0.2.", output.getvalue())
+            start.assert_not_called()
+
     def test_busy_port_or_stale_baseline_prevents_start(self):
-        for baseline, busy in ((BASE, True), (None, False), ([tun.APP_DEVICE, *BASE[1:]], False)):
-            with (patch.object(tun, "selected_route", return_value=baseline),
+        for baseline, busy, reason in (
+            (BASE, True, "MIXED_PORT_BUSY"),
+            ([tun.APP_DEVICE, *BASE[1:]], False, "STALE_DEVICE"),
+            ([tun.DEVICE.lower(), *BASE[1:]], False, "STALE_DEVICE"),
+        ):
+            with (patch.object(tun, "selected_route", return_value=(baseline, None)) as query,
                   patch.object(tun, "mixed_open", return_value=busy),
                   patch.object(tun.subprocess, "Popen") as start,
-                  self.assertRaisesRegex(RuntimeError, "WINDOWS_TUN_BASELINE_UNAVAILABLE")):
+                  patch.object(tun.time, "sleep"), patch("builtins.print"),
+                  self.assertRaisesRegex(RuntimeError, f"^WINDOWS_TUN_BASELINE_{reason}$")):
                 tun.probe_tun("core", PROFILE, EXIT)
+            self.assertEqual(query.call_count, 3 if busy else 1)
             start.assert_not_called()
 
 

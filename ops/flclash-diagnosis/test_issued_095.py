@@ -16,17 +16,30 @@ EXIT = "192.0.2.10"
 PROFILE = "00000000-0000-4000-8000-000000000001"
 LINK = f"{probe.BASE}/api/flclash/import/{PROFILE}/{'a' * 43}/profile.yaml"
 AUTO = LINK + "?transport=auto"
+SCENARIOS = ["AUTO_BOTH", "HY2_ONLY", "WG_ONLY", "ANDROID_AUTO", "ANDROID_HY2_ONLY",
+             "ANDROID_WG_ONLY", "ANDROID_FAILOVER", "DOH_SECONDARY"]
 
 
-def fixture():
+def fixture(*, android=False, ipv6=False, route6=False):
     host = urlsplit(probe.BASE).hostname
+    wg = {"name": "Proxy UDP", "type": "wireguard", "server": EXIT, "port": 51820,
+          "private-key": "synthetic-key", "remote-dns-resolve": True, "mtu": 1280,
+          "allowed-ips": ["0.0.0.0/0"], "ip-stack": {"mode": "mips", "congestion-controller": "bbr"}}
+    if ipv6:
+        wg["ipv6"] = "2001:db8::1"
+    if route6:
+        wg["allowed-ips"].append("::/0")
     return with_relay_fallback({
         "mixed-port": 7890, "bind-address": "127.0.0.1", "allow-lan": False,
         "mode": "rule", "dns": {}, "tun": {"enable": True}, "tcp-concurrent": True,
-        "hosts": {host: EXIT}, "rules": [f"DOMAIN,{host},DIRECT", "MATCH,Proxy UDP"],
-        "proxies": [{"name": "Proxy UDP", "type": "wireguard", "server": EXIT, "port": 51820, "remote-dns-resolve": True,
-                     "ip-stack": {"mode": "mips", "congestion-controller": "bbr"}}],
-    }, server=EXIT, port=8443, sni="oracle-flclash-relay.invalid", password="fixture", fingerprint="a" * 64)
+        "hosts": {host: EXIT, "dns.google": ["8.8.8.8", "8.8.4.4"]},
+        "rules": [f"DOMAIN,{host},DIRECT", "MATCH,Proxy UDP"], "proxies": [wg],
+    }, server=EXIT, port=8443, sni="oracle-flclash-relay.invalid", password="fixture",
+       fingerprint="a" * 64, android_095=android)
+
+
+def responses(**kwargs):
+    return [fixture(**kwargs), fixture(android=True, **kwargs)]
 
 
 class Issued095Test(unittest.TestCase):
@@ -35,7 +48,7 @@ class Issued095Test(unittest.TestCase):
         admin._ci_profile_id = PROFILE
         admin.api.side_effect = [{"url": AUTO}]
         with (patch.dict(os.environ, TRIAL="issued"), patch.object(sys, "argv", ["probe", "core"]),
-              patch.object(probe, "download_profile", side_effect=[fixture(), fixture()]) as download,
+              patch.object(probe, "download_profile", side_effect=responses()) as download,
               patch.object(probe, "public_address", return_value="192.0.2.2"),
               patch.object(probe, "running_core") as core, patch.object(probe.time, "sleep"),
               patch.object(probe, "verify_exit", side_effect=["192.0.2.3", EXIT]) as verify,
@@ -52,6 +65,7 @@ class Issued095Test(unittest.TestCase):
         ])
         self.assertEqual(core.call_count, 1)
         self.assertIs(core.call_args.args[1]["tun"]["enable"], False)
+        self.assertEqual(core.call_args.args[1]["rules"][-1], "MATCH,Proxy UDP")
         self.assertEqual(verify.call_args_list, [
             call("192.0.2.2", probe.DIRECT), call("192.0.2.2", probe.PROXY, EXIT),
         ])
@@ -64,14 +78,35 @@ class Issued095Test(unittest.TestCase):
                                  {"profiles": [{"id": PROFILE, "last_used_at": int(probe.time.time())}]}]
         with (patch.dict(os.environ, TRIAL="verify", TEST_FLCLASH_WINDOWS_TUN="1"),
               patch.object(sys, "argv", ["probe", "core"]),
-              patch.object(probe, "download_profile", side_effect=[fixture(), fixture()]),
+              patch.object(probe, "download_profile", side_effect=responses()) as download,
               patch.object(probe, "probe", return_value=True) as check,
               patch.object(probe, "probe_tun", return_value=True) as tun, patch("builtins.print")):
             probe.verify_profile(admin, PROFILE, EXIT, 51820)
-        self.assertEqual([c.kwargs["scenario"] for c in check.call_args_list],
-                         ["AUTO_BOTH", "HY2_ONLY", "WG_ONLY", "DOH_SECONDARY"])
-        self.assertEqual(len(tun.call_args.args[1]["proxies"]), 2)
-        self.assertEqual(admin.api.call_args, call("/api/flclash"))
+        self.assertEqual([c.kwargs["scenario"] for c in check.call_args_list], SCENARIOS)
+        self.assertEqual(download.call_count, 2)
+        self.assertEqual(admin.api.call_args_list, [
+            call("/api/flclash/" + PROFILE, {"action": "auto-link"}), call("/api/flclash"),
+        ])
+        trials = {c.kwargs["scenario"]: c.args[1] for c in check.call_args_list}
+        self.assertEqual(tun.call_args.args[1], trials["AUTO_BOTH"])
+        self.assertEqual(trials["DOH_SECONDARY"]["proxies"][0]["mtu"], 1280)
+        mobile = fixture(android=True)
+        mobile["tun"]["enable"] = False
+        self.assertEqual(trials["ANDROID_AUTO"], mobile)
+        failover = trials["ANDROID_FAILOVER"]
+        self.assertEqual(failover["proxies"][0]["server"], "127.0.0.1")
+        self.assertEqual(failover["proxies"][1], mobile["proxies"][1])
+        self.assertEqual(failover["proxy-groups"][0]["url"], "https://unavailable.invalid/")
+        self.assertEqual(failover["proxy-groups"][1], mobile["proxy-groups"][1])
+        self.assertEqual(failover["rules"], mobile["rules"])
+        for index, label in enumerate(("ANDROID_HY2_ONLY", "ANDROID_WG_ONLY")):
+            trial = trials[label]
+            node = mobile["proxies"][index]
+            self.assertEqual(trial["proxies"], [node])
+            self.assertEqual(trial["rules"], fixture()["rules"])
+            group, = trial["proxy-groups"]
+            self.assertEqual(group, dict(mobile["proxy-groups"][0], proxies=[node["name"]]))
+            self.assertIs(trial["tun"]["enable"], False)
 
     def test_failure_still_checks_other_paths_and_rejects_old_handshake(self):
         admin = Mock()
@@ -79,25 +114,60 @@ class Issued095Test(unittest.TestCase):
         admin.api.side_effect = [{"url": AUTO}] + 8 * [{"profiles": [{"id": PROFILE, "last_used_at": 1}]}]
         with (patch.dict(os.environ, TRIAL="verify", TEST_FLCLASH_WINDOWS_TUN="0"),
               patch.object(sys, "argv", ["probe", "core"]), patch.object(probe.time, "sleep"),
-              patch.object(probe, "download_profile", side_effect=[fixture(), fixture()]),
-              patch.object(probe, "probe", side_effect=[False, False, True, True]) as check,
-              patch("builtins.print"), self.assertRaisesRegex(RuntimeError, "AUTO_BOTH_HY2_ONLY_STALE_HANDSHAKE")):
+              patch.object(probe, "download_profile", side_effect=responses()),
+              patch.object(probe, "probe", side_effect=[False, False, True, True, False, True, True, True]) as check,
+              patch("builtins.print"), self.assertRaisesRegex(
+                  RuntimeError, "AUTO_BOTH_HY2_ONLY_ANDROID_HY2_ONLY_STALE_HANDSHAKE")):
             probe.verify_profile(admin, PROFILE, EXIT, 51820)
-        self.assertEqual([c.kwargs["scenario"] for c in check.call_args_list],
-                         ["AUTO_BOTH", "HY2_ONLY", "WG_ONLY", "DOH_SECONDARY"])
+        self.assertEqual([c.kwargs["scenario"] for c in check.call_args_list], SCENARIOS)
+
+    def test_rejects_unverified_peer_before_fetch_or_probe(self):
+        admin = Mock()
+        admin._ci_profile_id = None
+        with (patch.object(sys, "argv", ["probe", "core"]),
+              patch.object(probe, "download_profile") as download, patch.object(probe, "probe") as check,
+              self.assertRaisesRegex(RuntimeError, "PROFILE_NOT_VERIFIED")):
+            probe.verify_profile(admin, PROFILE, EXIT, 51820)
+        admin.api.assert_not_called()
+        download.assert_not_called()
+        check.assert_not_called()
 
     def test_comparison_isolates_transports_locally(self):
         with (patch.dict(os.environ, TRIAL="compare"),
-              patch.object(probe, "download_profile", side_effect=[fixture(), fixture()])):
+              patch.object(probe, "download_profile", side_effect=responses())):
             trials = dict(probe.profiles(AUTO, PROFILE, EXIT, 51820))
-        self.assertEqual(list(trials), ["AUTO_BOTH", "HY2_ONLY", "WG_ONLY"])
+        self.assertEqual(list(trials), ["AUTO_BOTH", "HY2_ONLY", "WG_ONLY", "ANDROID_AUTO"])
         self.assertEqual(trials["AUTO_BOTH"]["proxy-groups"], fixture()["proxy-groups"])
+        self.assertEqual(trials["ANDROID_AUTO"]["rules"][-1], "MATCH,Mobile Auto")
+        self.assertEqual(trials["ANDROID_AUTO"]["proxies"][1]["mtu"], 1200)
+        self.assertEqual(trials["ANDROID_AUTO"]["proxies"][0]["handshake-timeout"], 5)
         for index, label in enumerate(("HY2_ONLY", "WG_ONLY")):
             node = fixture()["proxies"][index]
             self.assertEqual(trials[label]["proxies"], [node])
             group, = trials[label]["proxy-groups"]
             self.assertEqual(group["proxies"], [node["name"]])
             self.assertEqual(group["empty-fallback"], "REJECT")
+
+    def test_ipv6_address_or_route_prevents_mobile_mtu_reduction(self):
+        for ipv6, route6 in ((True, False), (False, True), (True, True)):
+            pair = responses(ipv6=ipv6, route6=route6)
+            with (self.subTest(ipv6=ipv6, route6=route6), patch.dict(os.environ, TRIAL="verify"),
+                  patch.object(probe, "download_profile", side_effect=pair)):
+                trials = dict(probe.profiles(AUTO, PROFILE, EXIT, 51820))
+                self.assertEqual(trials["ANDROID_WG_ONLY"]["proxies"][0]["mtu"], 1280)
+            pair = responses(ipv6=ipv6, route6=route6)
+            pair[1]["proxies"][1]["mtu"] = 1200
+            with (patch.object(probe, "download_profile", side_effect=pair),
+                  self.assertRaisesRegex(RuntimeError, "DISTINCT")):
+                list(probe.profiles(AUTO, PROFILE, EXIT, 51820))
+
+    def test_windows_transport_must_not_receive_mobile_overrides(self):
+        for index, change in ((0, {"handshake-timeout": 5}), (1, {"mtu": 1200})):
+            pair = responses()
+            pair[0]["proxies"][index].update(change)
+            with (patch.object(probe, "download_profile", side_effect=pair),
+                  self.assertRaisesRegex(RuntimeError, "WINDOWS_TRANSPORT")):
+                list(probe.profiles(AUTO, PROFILE, EXIT, 51820))
 
     def test_rejects_legacy_links_and_unexpected_parameters(self):
         for url in (LINK, LINK + "?transport=hysteria2", AUTO + "&tuning=legacy"):
@@ -114,12 +184,23 @@ class Issued095Test(unittest.TestCase):
             ("PACING", lambda p: p["proxies"][1].pop("ip-stack")),
             ("FALLBACK", lambda p: p["proxy-groups"][0].update(url="https://1.1.1.1/cdn-cgi/trace")),
             ("PROBE_DNS_BYPASS", lambda p: p["hosts"].update({"www.cloudflare.com": "1.1.1.1"})),
+            ("PROBE_DNS_BYPASS", lambda p: p["hosts"].update({"www.gstatic.com": "1.1.1.1"})),
+            ("PROBE_DNS_BYPASS", lambda p: p["hosts"].update({"+.gstatic.com": "1.1.1.1"})),
             ("PROBE_DNS_BYPASS", lambda p: p["proxies"][1].update({"remote-dns-resolve": False})),
             ("FALLBACK", lambda p: p["proxy-groups"][0].update({"empty-fallback": "DIRECT"})),
             ("FALLBACK", lambda p: p["proxy-groups"][0]["proxies"].reverse()),
+            ("FALLBACK", lambda p: p["proxy-groups"][1].update(url=p["proxy-groups"][0]["url"])),
+            ("FALLBACK", lambda p: p["proxy-groups"][1].update({"empty-fallback": "DIRECT"})),
+            ("FALLBACK", lambda p: p["proxy-groups"][1]["proxies"].reverse()),
+            ("FALLBACK", lambda p: p["proxy-groups"].pop()),
+            ("ROUTING", lambda p: p["rules"].__setitem__(-1, "MATCH,Proxy UDP")),
+            ("DISTINCT", lambda p: p["proxies"][0].pop("handshake-timeout")),
+            ("DISTINCT", lambda p: p["proxies"][1].update(mtu=1280)),
+            ("DISTINCT", lambda p: p["proxies"][1].update({"private-key": "other"})),
+            ("DISTINCT", lambda p: p["proxy-groups"][1].update(hidden=1)),
             ("DISTINCT", lambda p: p["proxies"][0].update(password="other")),
         ):
-            android = fixture()
+            android = fixture(android=True)
             change(android)
             with (self.subTest(code=code), patch.object(probe, "download_profile", side_effect=[fixture(), android]),
                   self.assertRaisesRegex(RuntimeError, code)):

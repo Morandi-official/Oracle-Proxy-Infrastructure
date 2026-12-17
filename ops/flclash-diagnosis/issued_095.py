@@ -1,9 +1,11 @@
 """Bounded HTTPS goodput through real fixed test FlClash v0.9.5 subscriptions."""
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+import json
 import os
 from pathlib import Path
 import re
+import socket
 import sys
 import time
 from urllib.parse import urlsplit
@@ -12,6 +14,14 @@ from giant import public_address
 from issued_profile import BASE, download_profile, probe, probe_tun
 from test_account import issued_profile, main
 from throughput import DIRECT, HOST, PROXY, running_core, transfer, verify_exit
+
+
+MOBILE_SELECTION = {"type": "url-test", "interval": 8, "timeout": 4500, "tolerance": 650}
+MOBILE_GROUP = {
+    "name": "Mobile Auto", "type": "fallback", "proxies": ["Proxy UDP", "WireGuard"],
+    "url": "https://www.gstatic.com/generate_204", "interval": 6, "timeout": 4000,
+    "hidden": True, "lazy": True, "max-failed-times": 2, "empty-fallback": "REJECT",
+}
 
 
 def wave(address, route, upload):
@@ -29,9 +39,10 @@ def wave(address, route, upload):
     return f"{count * size * 2**20 * 8 / elapsed / 1e6:.2f}"
 
 
-def validate_automatic(profile, expected, port):
+def validate_automatic(profile, expected, port, *, android=False):
     admin_host = urlsplit(BASE).hostname
-    if (profile["rules"] != [f"DOMAIN,{admin_host},DIRECT", "MATCH,Proxy UDP"]
+    route = "Mobile Auto" if android else "Proxy UDP"
+    if (profile["rules"] != [f"DOMAIN,{admin_host},DIRECT", f"MATCH,{route}"]
             or profile["hosts"].get(admin_host) != expected or profile["mode"] != "rule"
             or profile["allow-lan"] is not False or profile["bind-address"] != "127.0.0.1"
             or profile["mixed-port"] != 7890 or profile["tun"]["enable"] is not True):
@@ -50,14 +61,34 @@ def validate_automatic(profile, expected, port):
     if ({"up", "down"} & hy.keys() or profile.get("tcp-concurrent") is not True
             or wg.get("ip-stack") != {"mode": "mips", "congestion-controller": "bbr"}):
         raise RuntimeError("UNEXPECTED_AUTOMATIC_PACING")
-    if "www.cloudflare.com" in profile["hosts"] or wg.get("remote-dns-resolve") is not True:
+    if not android and ("handshake-timeout" in hy or wg.get("mtu") != 1280):
+        raise RuntimeError("UNEXPECTED_WINDOWS_TRANSPORT")
+    # Only the subscription origin and the DoH bootstrap may be pinned.
+    # This also excludes wildcard hosts that would bypass either DNS probe.
+    if profile["hosts"].keys() - {admin_host, "dns.google"} or wg.get("remote-dns-resolve") is not True:
         raise RuntimeError("UNEXPECTED_PROBE_DNS_BYPASS")
-    if profile["proxy-groups"] != [{
+    groups = [{
         "name": "Proxy UDP", "type": "fallback", "proxies": ["Hysteria2", "WireGuard"],
         "url": "https://www.cloudflare.com/cdn-cgi/trace", "interval": 10, "timeout": 5000,
         "lazy": False, "max-failed-times": 2, "empty-fallback": "REJECT",
-    }]:
+    }]
+    if android:
+        groups[0].update(MOBILE_SELECTION)
+        groups.append(MOBILE_GROUP)
+    if profile["proxy-groups"] != groups:
         raise RuntimeError("UNEXPECTED_AUTOMATIC_FALLBACK")
+
+
+def _isolated(profile, index):
+    # Keep the original credentials and the admin-origin rule. Neither a
+    # second group nor its other transport may rescue a failed single path.
+    trial = deepcopy(profile)
+    node = trial["proxies"][index]
+    trial["proxies"] = [node]
+    trial["proxy-groups"] = trial["proxy-groups"][:1]
+    trial["proxy-groups"][0]["proxies"] = [node["name"]]
+    trial["rules"][-1] = "MATCH,Proxy UDP"
+    return trial
 
 
 def profiles(url, identity, expected, port):
@@ -69,22 +100,33 @@ def profiles(url, identity, expected, port):
     def get(platform):
         profile = download_profile(base, identity, options={"transport": "auto"},
                                    user_agent=f"FlClash/v0.9.5 clash-verge Platform/{platform}")
-        validate_automatic(profile, expected, port)
+        validate_automatic(profile, expected, port, android=platform == "android")
         return profile
 
     automatic = get("windows")
-    if automatic != get("android"):
+    android = get("android")
+    # Derive the only acceptable mobile changes from the Windows response.
+    # Compare JSON types too (Python otherwise equates true with 1).
+    reference = deepcopy(automatic)
+    hy, wg = reference["proxies"]
+    hy["handshake-timeout"] = 5
+    if not wg.get("ipv6") and wg.get("allowed-ips") == ["0.0.0.0/0"]:
+        wg["mtu"] = 1200
+    reference["proxy-groups"][0].update(MOBILE_SELECTION)
+    reference["proxy-groups"].append(MOBILE_GROUP)
+    reference["rules"][-1] = "MATCH,Mobile Auto"
+    if json.dumps(reference, sort_keys=True) != json.dumps(android, sort_keys=True):
         raise RuntimeError("DISTINCT_AUTOMATIC_PROFILES")
-    automatic["tun"]["enable"] = False
+    automatic["tun"]["enable"] = android["tun"]["enable"] = False
     yield "AUTO_BOTH", automatic
-    if os.environ.get("TRIAL") in ("compare", "verify"):
-        # Isolate each issued transport locally, without a second subscription.
-        for index, label in enumerate(("HY2_ONLY", "WG_ONLY")):
-            trial = deepcopy(automatic)
-            node = trial["proxies"][index]
-            trial["proxies"] = [node]
-            trial["proxy-groups"][0]["proxies"] = [node["name"]]
-            yield label, trial
+    mode = os.environ.get("TRIAL")
+    if mode in ("compare", "verify"):
+        yield "HY2_ONLY", _isolated(automatic, 0)
+        yield "WG_ONLY", _isolated(automatic, 1)
+        yield "ANDROID_AUTO", android
+    if mode == "verify":
+        yield "ANDROID_HY2_ONLY", _isolated(android, 0)
+        yield "ANDROID_WG_ONLY", _isolated(android, 1)
 
 
 def verify_profile(admin, profile_id, expected_exit, listen_port):
@@ -95,10 +137,22 @@ def verify_profile(admin, profile_id, expected_exit, listen_port):
         args = {expected_exit}, "2603:c020:c015:8100::10"
         failures = []
         started = int(time.time())
-        for label in ("AUTO_BOTH", "HY2_ONLY", "WG_ONLY"):
-            if not probe(binary, trials[label], *args, scenario=label):
+        # One core at a time: each platform uses the same fixed peer and bearer.
+        for label, profile in trials.items():
+            if not probe(binary, profile, *args, scenario=label):
                 failures.append(label)
                 print(f"ISSUED_095_{label}=FAIL", flush=True)
+        # Only this runner sees the outage. A loopback UDP sink cannot
+        # complete QUIC, and .invalid cannot satisfy the first HTTPS test.
+        # A working second check must select the real fixed WireGuard peer.
+        mobile = deepcopy(trials["ANDROID_AUTO"])
+        print(f"ANDROID_WG_MTU={mobile['proxies'][1]['mtu']}", flush=True)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sink:
+            sink.bind(("127.0.0.1", 0))
+            mobile["proxies"][0].update(server="127.0.0.1", port=sink.getsockname()[1])
+            mobile["proxy-groups"][0]["url"] = "https://unavailable.invalid/"
+            if not probe(binary, mobile, *args, scenario="ANDROID_FAILOVER"):
+                failures.append("ANDROID_FAILOVER")
         # A previous run leaves a timestamp on this fixed peer. Require a
         # handshake from this run before reporting WireGuard as working.
         for _ in range(8):

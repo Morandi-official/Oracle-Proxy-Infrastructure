@@ -1,5 +1,6 @@
 """Check the issued and FlClash v0.9.5 desktop TUN settings on a disposable Windows runner."""
 from copy import deepcopy
+from ipaddress import IPv4Address, IPv4Network
 import json
 import os
 from pathlib import Path
@@ -49,7 +50,8 @@ def selected_route():
     # identifies the selected route before, during and after each run.
     command = """
     $route = @(Find-NetRoute -RemoteIPAddress 1.1.1.1 -ErrorAction Stop | Where-Object DestinationPrefix)
-    if ($route.Count -ne 1) { exit 1 }
+    if ($route.Count -eq 0) { exit 2 }
+    if ($route.Count -ne 1) { exit 3 }
     $r = $route[0]
     Write-Output "$($r.InterfaceAlias)|$($r.InterfaceIndex)|$($r.DestinationPrefix)|$($r.NextHop)"
     """
@@ -57,11 +59,21 @@ def selected_route():
         result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
                                 capture_output=True, text=True, timeout=8)
     except subprocess.TimeoutExpired:
-        return None
+        return None, "ROUTE_TIMEOUT"
+    except (OSError, UnicodeError):
+        return None, "ROUTE_COMMAND"
+    if result.returncode:
+        return None, {2: "NO_ROUTE", 3: "AMBIGUOUS_ROUTE"}.get(result.returncode, "ROUTE_COMMAND")
     route = result.stdout.strip().split("|")
-    if result.returncode == 0 and len(route) == 4 and all(route):
-        return route
-    return None
+    try:
+        alias, index, prefix, hop = route
+        IPv4Address(hop)  # Includes on-link routes with the next hop 0.0.0.0.
+        if (alias.strip() and len(result.stdout.strip().splitlines()) == 1 and int(index) > 0
+                and IPv4Address("1.1.1.1") in IPv4Network(prefix)):
+            return route, None
+    except ValueError:
+        pass
+    return None, "INVALID_ROUTE"
 
 
 def mixed_open():
@@ -72,12 +84,29 @@ def mixed_open():
         return False
 
 
+def wait_for_baseline(label):
+    # The first NetTCPIP query can be slow and the preceding proxy-only
+    # probe just released 7890. Recheck both before starting any TUN.
+    for attempt in range(3):
+        baseline, failure = selected_route()
+        if baseline:
+            if baseline[0].casefold() in (DEVICE.casefold(), APP_DEVICE.casefold()):
+                raise RuntimeError(f"WINDOWS_TUN_{label}BASELINE_STALE_DEVICE")
+            if not mixed_open():
+                return baseline
+            failure = "MIXED_PORT_BUSY"
+        if attempt < 2:
+            print(f"WINDOWS_TUN_{label}BASELINE_RETRY={failure}", flush=True)
+            time.sleep(0.5)
+    raise RuntimeError(f"WINDOWS_TUN_{label}BASELINE_{failure}")
+
+
 def wait_for_route(process, device):
     deadline = time.monotonic() + 16
     while time.monotonic() < deadline:
         if process.poll() is not None:
             return False
-        route = selected_route()
+        route, _ = selected_route()
         if route and route[0] == device and mixed_open():
             return True
         time.sleep(0.4)
@@ -103,7 +132,8 @@ def stop_tun(process, baseline):
                 process.wait(timeout=5)
     deadline = time.monotonic() + 16
     while time.monotonic() < deadline:
-        if selected_route() == baseline and not mixed_open():
+        route, _ = selected_route()
+        if route == baseline and not mixed_open():
             return
         time.sleep(0.4)
     raise RuntimeError("WINDOWS_TUN_NOT_RESTORED")
@@ -126,9 +156,7 @@ def check_https(name, url, proxy_args, exits):
 
 def run_scenario(binary, profile, expected_exit, label):
     device = profile["tun"]["device"]
-    baseline = selected_route()
-    if not baseline or baseline[0] in (DEVICE, APP_DEVICE) or mixed_open():
-        raise RuntimeError("WINDOWS_TUN_BASELINE_UNAVAILABLE")
+    baseline = wait_for_baseline(label)
     with tempfile.TemporaryDirectory(prefix="flclash-windows-tun-") as directory:
         config = Path(directory) / "profile.yaml"
         config.write_text(json.dumps(profile), encoding="utf-8")

@@ -82,8 +82,8 @@ def render_hysteria2(base, *, server, port, sni, password, android_0896=False, f
     return result
 
 
-def with_relay_fallback(base, *, prefer_backup=False, android_0896=False, **settings):
-    """One device, one policy group. Never fall back to a direct connection."""
+def with_relay_fallback(base, *, prefer_backup=False, android_0896=False, android_095=False, **settings):
+    """One device and one visible policy group. Never fall back to a direct connection."""
     relay = render_hysteria2(base, android_0896=android_0896, pacing='adaptive', **settings)
     result = deepcopy(base)
     nodes = result['proxies']
@@ -93,6 +93,15 @@ def with_relay_fallback(base, *, prefer_backup=False, android_0896=False, **sett
         nodes[0]['name'] = 'WireGuard'
     primary = relay['proxies'][0]
     primary['name'] = 'Hysteria2'
+    if android_095:
+        # A positive value lets concurrent streams share one in-flight QUIC
+        # handshake without blocking each caller behind the connection lock.
+        primary['handshake-timeout'] = 5
+        for node in nodes:
+            # Leave room for WireGuard overhead on a 1280-byte IPv4 path.
+            # Dual-stack interfaces need an inner MTU of at least 1280.
+            if not node.get('ipv6') and node.get('allowed-ips') == ['0.0.0.0/0']:
+                node['mtu'] = 1200
     # Retain the operator's first choice if there is a second authorized ingress.
     nodes.insert(1 if prefer_backup and len(nodes) > 1 else 0, primary)
     if android_0896:
@@ -104,4 +113,18 @@ def with_relay_fallback(base, *, prefer_backup=False, android_0896=False, **sett
         'url': 'https://www.cloudflare.com/cdn-cgi/trace', 'interval': 10, 'timeout': 5000,
         'lazy': False, 'max-failed-times': 2, 'empty-fallback': 'REJECT',
     }]
+    if android_095 and len(nodes) == 2:
+        # Keep a working backup through small latency swings instead of
+        # immediately reverting on the first good sample from a flapping path.
+        # Multi-ingress configurations retain the operator's existing order.
+        result['proxy-groups'][0].update(type='url-test', interval=8, timeout=4500, tolerance=650)
+        # Check the selected path against a second origin with the *same*
+        # WireGuard adapter as backup. If both second-origin probes fail,
+        # v0.9.5 fallback uses its first candidate (the original group).
+        result['proxy-groups'].append({
+            'name': 'Mobile Auto', 'type': 'fallback', 'proxies': [_NODE_NAME, 'WireGuard'],
+            'url': 'https://www.gstatic.com/generate_204', 'interval': 6, 'timeout': 4000,
+            'hidden': True, 'lazy': True, 'max-failed-times': 2, 'empty-fallback': 'REJECT',
+        })
+        result['rules'][-1] = 'MATCH,Mobile Auto'
     return result

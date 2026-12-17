@@ -8,7 +8,20 @@ Android 与 Windows 的 [v0.9.5](https://github.com/concord-net/FlClash/tree/deb
 
 在使用旧版 15 秒 IP 探测的 v0.9.5 内核 Linux 回环测试中，使用真实 Hysteria2 与 WireGuard 测试对端、受控 TLS 健康检查和新建的 HTTP 请求。停止转发 Hysteria2 报文后约 16.8 秒观察到 WireGuard 响应，恢复后约 12.6 秒观察到 Hysteria2 响应。两路同时中断时请求失败，测试用的直连服务没有收到流量。该测试未开启系统 TUN，不代表用户所在地的切换时间。
 
-2026 年 12 月 17 日在隔离回环环境中只让 Hysteria2 的域名请求失败，同时保留 IP 通信、WireGuard 隧道内的 DoH 解析和 HTTPS 证书检查。旧版 15 秒 IP 探测连续 32 秒将两路都判为可用，102 个域名请求全部失败。仅缩至 10 秒仍有 71 个请求连续失败。改用每 10 秒对 `https://www.cloudflare.com/cdn-cgi/trace` 做 HTTPS 探测，在这一轮中约 10.1 秒后新请求经 WireGuard 成功，恢复后约 9.9 秒回到 Hysteria2。测量使用临时测试账号和本地 TLS 证书，不包含真实客户端到 Oracle 的线路。两路共用同一公网 IP、UDP 和探测站点，均不可用时不能提供可用的备用路径。
+2026 年 12 月 17 日在隔离回环环境中只让 Hysteria2 的域名请求失败，同时保留 IP 通信、WireGuard 隧道内的 DoH 解析和 HTTPS 证书检查。旧版 15 秒 IP 探测连续 32 秒将两路都判为可用，102 个域名请求全部失败。仅缩至 10 秒仍有 71 个请求连续失败。改用每 10 秒对 `https://www.cloudflare.com/cdn-cgi/trace` 做 HTTPS 探测，在这一轮中约 10.1 秒后新请求经 WireGuard 成功，恢复后约 9.9 秒回到 Hysteria2。测量使用临时测试账号和本地 TLS 证书，不包含真实客户端到 Oracle 的线路。该轮两路共用同一公网 IP、UDP 和探测站点，均不可用时不能提供可用的备用路径。
+
+### Android v0.9.5 的单入口双协议配置
+
+更新时用默认的 `FlClash/v0.9.5 clash-verge Platform/android`。服务端按 User-Agent 区分响应，保留用户原有的配置链接、节点密钥、授权和计费。Windows 保持原来的优先顺序。安卓使用以下策略。
+
+- `Proxy UDP` 用 `url-test` 每 8 秒通过两个协议探测 Cloudflare 域名。超时 4.5 秒，容差 650 毫秒，减少短时故障后立即切回。这是选路容差，无法将网络时延限制在 650 毫秒内。
+- 隐藏的 `Mobile Auto` 在启动时和活跃时每 6 秒用 `www.gstatic.com` 检查当前选择和原有 WireGuard 节点。超时 4 秒。该站点两路均失败时内核仍尝试第一个候选 `Proxy UDP`。没有新增 WireGuard 实例或直连后备。额外探测会增加流量和电量开销。
+- Hysteria2 设置 5 秒握手超时，以共享进行中的握手。纯 IPv4 WireGuard 的 MTU 调为 1200，双栈保持 1280。Android 系统 VPN 的 MTU 由应用自身决定。
+- `ANDROID_FAILOVER` 仅在临时执行器内将 Hysteria2 指向本机无响应 UDP 套接字，并把第一组探测目标换成无效域名。保留第二组的实际域名和真实 WireGuard 对端，核对 IP、域名两种 HTTPS 请求的 Oracle 出口。线上对端不受故障模拟影响。
+
+在 v0.9.5 内核和本机受控双端上，双向各增加 150 毫秒时延，使用受控 TLS 和隧道内 DoH，每 0.5 秒新建一个请求，请求超时 3.5 秒。于启动后 4.2、7.7、11、14.4 秒分别注入故障，比较原版十秒单站点策略和安卓新配置。Hysteria2 连续断开 18 秒时，四轮首个新请求通过 WireGuard 成功返回平均从 12.03 秒缩短到 6.03 秒，36 秒观察窗中失败从 89/288 降到 41/288。前 40 秒每 13 秒中断 6 秒时，49 秒观察窗中失败从 94/392 降到 32/392。模拟期间 WireGuard 始终可用，不代表手机实测，也不涵盖两个协议同时断网的情况。
+
+### 线上检查与回滚范围
 
 GitHub 的只读健康检查只核对入口与授权。需要定位故障时，在 main 手动运行 `oracle-health.yml` 并选择 `review_profiles` 查看匿名汇总，再运行 `flclash-issued-profile-check.yml` 测试实际出口。握手标记按账号组汇总，少于两个有效账号时隐藏。WireGuard 握手可能由客户端健康检查触发，不能证明用户网页访问成功。
 
@@ -61,9 +74,9 @@ WireGuard 使用 `windows-stock/origin` 的临时对端和 HTTP 服务，上传 
 
 旧高速订阅的上行和下行目标均为 72 Mbps。服务端单流初始接收窗口由 2 MiB 调为 4 MiB，连接初始窗口由 4 MiB 调为 8 MiB，单连接总上限仍为 8 MiB。按上面的方法，在无额外随机丢包的 100 Mbps 对称模拟链路上，往返 270 ms，上传和下载各 16 MiB。两轮高速档的上传中位数为 61.10 Mbps，下载为 61.38 Mbps。仅比较接收窗口时，往返 350 ms，上传中位数从 54.44 提升至 58.79 Mbps。该实验无法预测公网限速或丢包。
 
-在 GitHub Actions 手动运行 `flclash-095-performance.yml`。`issued` 比较直连与自动订阅，`compare` 还会从同一份配置中分别选取 Hysteria2 和 WireGuard 对照。先核对出口，再按方向并发传输六份 4 MiB 数据，计时包含建连。只要有一份不完整就标为 INCOMPLETE。测试使用内核的本地代理端口，不包含系统 TUN 栈。
+在 GitHub Actions 手动运行 `flclash-095-performance.yml`。`issued` 比较直连与 Windows 自动订阅，`compare` 还会分别选取 Hysteria2 和 WireGuard 对照，并验证同一个链接下发的 Android 自动配置。先核对出口，再按方向并发传输六份 4 MiB 数据，计时包含建连。只要有一份不完整就标为 INCOMPLETE。测试使用内核的本地代理端口，不包含系统 TUN 栈。
 
-`flclash-issued-profile-check.yml` 按 Linux、Windows 的顺序验证自动订阅、两条线路和备用 DNS，并在 Windows 对下发的 mixed 栈及模拟应用默认设置的 mips 栈分别检查 TUN 路由、实际出口和退出后的路由恢复。两端均从 v0.9.5 的固定内核提交构建。命令行测试在核验源文件摘要后启用监听和 TUN 初始化，代替 Flutter 完成这两步。测试不涵盖 Android 真机、用户接入网络或 Flutter 界面。
+`flclash-issued-profile-check.yml` 按 Linux、Windows 的顺序验证两种平台的自动订阅、两条线路和备用 DNS，并在 Windows 对下发的 mixed 栈及模拟应用默认设置的 mips 栈分别检查 TUN 路由、实际出口和退出后的路由恢复。两端均从 v0.9.5 的固定内核提交构建。命令行测试在核验源文件摘要后启用监听和 TUN 初始化，代替 Flutter 完成这两步。测试不涵盖 Android 真机、用户接入网络或 Flutter 界面。
 
 云端测速与兼容性验收串行使用 [固定测试账号](../../docs/github-environments.md#固定测试设备与原生验收隔离) 的同一台设备和地址。每次运行均校验固定绑定，不生成临时设备。2026 年 12 月 15 日，[自动订阅](https://github.com/Morandi-official/Oracle-Proxy-Infrastructure/actions/runs/49480683554) 测得下载 49.39、上传 46.19 Mbps。[另一台云端运行机的对照](https://github.com/Morandi-official/Oracle-Proxy-Infrastructure/actions/runs/49481566591) 测得自动订阅 45.14 / 41.24、单独 Hysteria2 44.32 / 39.49、单独 WireGuard 22.94 / 36.46 Mbps。两次均未达到双向 50 Mbps。
 

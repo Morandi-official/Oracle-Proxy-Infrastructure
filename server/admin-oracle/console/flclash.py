@@ -377,6 +377,7 @@ def download(request,profile_id,token):
                 data = with_relay_fallback(
                     data, **relay[0], password=relay_password(row, relay[1]),
                     android_0896=android_0896, prefer_backup=preferred == 'backup',
+                    android_095=platform == 'android' and not android_0896,
                 )
         elif hysteria2:
             if not relay_allowed(peer, user):

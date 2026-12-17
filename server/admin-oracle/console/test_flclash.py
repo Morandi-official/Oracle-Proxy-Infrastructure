@@ -174,7 +174,8 @@ class FlClashTests(TestCase):
     self.assertEqual(response['Subscription-Userinfo'],self.download(original)['Subscription-Userinfo'])
     self.assertIn('no-store',response['Cache-Control'])
     data=json.loads(response.content)
-    self.assertEqual(data['rules'],[f'DOMAIN,{flclash.settings.ADMIN_HOST},DIRECT','MATCH,Proxy UDP'])
+    target='Mobile Auto' if platform=='android' else 'Proxy UDP'
+    self.assertEqual(data['rules'],[f'DOMAIN,{flclash.settings.ADMIN_HOST},DIRECT',f'MATCH,{target}'])
     self.assertEqual(data['hosts'][flclash.settings.ADMIN_HOST],options['server'])
     hy,wg=data['proxies']
     self.assertEqual([hy['type'],wg['type']],['hysteria2','wireguard'])
@@ -184,16 +185,28 @@ class FlClashTests(TestCase):
     self.assertFalse({'up','down','private-key'} & hy.keys())
     self.assertEqual(wg['private-key'],flclash.material(row)['private_key'])
     self.assertEqual(wg['ip-stack']['congestion-controller'],'bbr')
-    group,=data['proxy-groups']
-    self.assertEqual(group['type'],'fallback')
+    self.assertEqual(wg['mtu'],1280)
+    self.assertIn('::/0',wg['allowed-ips'])
+    group,*extra=data['proxy-groups']
+    if platform=='android':
+     self.assertEqual(hy['handshake-timeout'],5)
+     self.assertEqual(extra,[{'name':'Mobile Auto','type':'fallback','proxies':['Proxy UDP','WireGuard'],
+        'url':'https://www.gstatic.com/generate_204','interval':6,'timeout':4000,'hidden':True,'lazy':True,
+        'max-failed-times':2,'empty-fallback':'REJECT'}])
+     self.assertNotIn('www.gstatic.com',data['hosts'])
+    else:
+     self.assertNotIn('handshake-timeout',hy)
+     self.assertFalse(extra)
+    self.assertEqual(group['type'],'url-test' if platform=='android' else 'fallback')
     self.assertEqual(group['proxies'],[hy['name'],wg['name']])
     self.assertEqual(group['empty-fallback'],'REJECT')
     self.assertFalse(group['lazy'])
     self.assertEqual(group['url'],'https://www.cloudflare.com/cdn-cgi/trace')
     self.assertNotIn('www.cloudflare.com',data['hosts'])
     self.assertTrue(wg['remote-dns-resolve'])
-    self.assertEqual(group['interval'],10)
-    self.assertEqual(group['timeout'],5000)
+    self.assertEqual(group['interval'],8 if platform=='android' else 10)
+    self.assertEqual(group['timeout'],4500 if platform=='android' else 5000)
+    self.assertEqual(group.get('tolerance'),650 if platform=='android' else None)
     self.assertEqual(Client().get(url+'&tuning=throughput&udp=8443&routing=cn-direct',secure=True,headers=headers).content,response.content)
    self.engine.db.execute('INSERT INTO user_rates VALUES (?,?,?,?)',(self.user['id'],1,10000000,None))
    limited=json.loads(self.download(url).content)
@@ -209,6 +222,29 @@ class FlClashTests(TestCase):
   self.assertEqual(self.download(url).status_code,503)
   self.assertEqual(self.post(path,{'action':'revoke'}).status_code,200)
   self.assertEqual(self.download(url).status_code,404)
+ def test_android_auto_ipv4_mtu_and_ua_scope(self):
+  self.create();row=FlClashProfile.objects.get();path=f'/api/flclash/{row.pk}'
+  url=self.post(path,{'action':'auto-link'}).json()['url']
+  options={'server':'152.67.156.100','port':8443,'sni':'oracle-flclash-relay.invalid','fingerprint':'a'*64}
+  with patch.object(flclash,'relay_settings',return_value=(options,bytes(range(32)))),patch.object(flclash,'ipv6_info',return_value=None):
+   for ua,android in (('FlClash/v0.9.5 clash-verge Platform/android',True),
+                      ('FlClash/v0.9.5 clash-verge Platform/windows',False),
+                      ('FlClash/v0.8.96 clash-verge Platform/android',False),('Android',False)):
+    response=Client().get(url,secure=True,headers={'User-Agent':ua})
+    self.assertIn('User-Agent',response['Vary'])
+    data=json.loads(response.content)
+    hy,wg=data['proxies']
+    self.assertEqual(wg['allowed-ips'],['0.0.0.0/0'])
+    self.assertEqual(wg['mtu'],1200 if android else 1280)
+    self.assertEqual(wg['private-key'],flclash.material(row)['private_key'])
+    self.assertEqual(len(data['proxy-groups']),2 if android else 1)
+    self.assertEqual('handshake-timeout' in hy,android)
+   with patch.object(flclash,'relay_allowed',return_value=False):
+    restricted=json.loads(Client().get(url,secure=True,headers={'User-Agent':'FlClash/v0.9.5 clash-verge Platform/android'}).content)
+    self.assertEqual([p['type'] for p in restricted['proxies']],['wireguard'])
+    self.assertEqual(restricted['rules'][-1],'MATCH,Proxy UDP')
+    self.assertEqual(restricted['proxy-groups'],[])
+  self.assertEqual(self.calls.count('peer.enroll'),1)
  def test_hysteria2_issues_an_independent_link_without_a_new_device(self):
   self.create();row=FlClashProfile.objects.get();original=self.link(row.pk)
   path=f'/api/flclash/{row.pk}'

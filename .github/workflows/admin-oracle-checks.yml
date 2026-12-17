@@ -2,10 +2,10 @@ name: Oracle self-hosted administrator console checks
 
 on:
   pull_request:
-    paths: ['server/admin-oracle/**', 'ops/oracle-project/**', 'ops/network/**', 'ops/flclash-diagnosis/*.py', '.github/workflows/flclash-test-account.yml', '.github/workflows/flclash-issued-profile-check.yml', '.github/workflows/flclash-095-performance.yml', '.github/workflows/oracle-health.yml', '.github/workflows/admin-*.yml', '.github/workflows/oracle-project-ops.yml']
+    paths: ['server/admin-oracle/**', 'ops/oracle-project/**', 'ops/network/**', 'ops/ci/ubuntu-dependencies.sh', 'ops/flclash-diagnosis/*.py', '.github/workflows/flclash-test-account.yml', '.github/workflows/flclash-issued-profile-check.yml', '.github/workflows/flclash-095-performance.yml', '.github/workflows/oracle-health.yml', '.github/workflows/admin-*.yml', '.github/workflows/oracle-project-ops.yml']
   push:
     branches: [main]
-    paths: ['server/admin-oracle/**', 'ops/oracle-project/**', 'ops/network/**', 'ops/flclash-diagnosis/*.py', '.github/workflows/flclash-test-account.yml', '.github/workflows/flclash-issued-profile-check.yml', '.github/workflows/flclash-095-performance.yml', '.github/workflows/oracle-health.yml', '.github/workflows/admin-*.yml', '.github/workflows/oracle-project-ops.yml']
+    paths: ['server/admin-oracle/**', 'ops/oracle-project/**', 'ops/network/**', 'ops/ci/ubuntu-dependencies.sh', 'ops/flclash-diagnosis/*.py', '.github/workflows/flclash-test-account.yml', '.github/workflows/flclash-issued-profile-check.yml', '.github/workflows/flclash-095-performance.yml', '.github/workflows/oracle-health.yml', '.github/workflows/admin-*.yml', '.github/workflows/oracle-project-ops.yml']
 
 permissions:
   contents: read
@@ -85,7 +85,8 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install playwright==1.56.0 "$(awk '/^Django==/{print;exit}' server/admin-oracle/requirements.txt)"
-      - run: python -m playwright install --with-deps chromium firefox
+      - name: Install Playwright using the signed Ubuntu archive
+        run: bash ops/ci/ubuntu-dependencies.sh browsers "$(command -v python)"
       - name: Synthetic management UI with real persistent policy engine
         run: python ops/oracle-project/management_ui_acceptance.py
       - name: Actual browsers preserve a website password without attempting old credentials
@@ -107,7 +108,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install dependencies on disposable runner only
-        run: sudo apt-get update && sudo apt-get install -y caddy python3-venv openssh-server wireguard-tools ipset iproute2 iptables iperf3
+        run: bash ops/ci/ubuntu-dependencies.sh lifecycle
       - name: Validate HTTPS reverse proxy configuration
         run: caddy validate --config server/admin-oracle/deploy/Caddyfile --adapter caddyfile
       - name: Pin and validate actual FlClash-compatible Mihomo UDP-only configuration

@@ -99,7 +99,9 @@ def with_relay_fallback(base, *, prefer_backup=False, android_0896=False, **sett
         result['rules'].insert(0, _carrier_rule(primary['server'], primary['port']))
     result['proxy-groups'] = [{
         'name': _NODE_NAME, 'type': 'fallback', 'proxies': [node['name'] for node in nodes],
-        'url': 'https://1.1.1.1/cdn-cgi/trace', 'interval': 15, 'timeout': 5000,
+        # An IP-only check stays green when the relay cannot resolve domain
+        # names. Exercise each outbound's own resolver and TLS handshake.
+        'url': 'https://www.cloudflare.com/cdn-cgi/trace', 'interval': 10, 'timeout': 5000,
         'lazy': False, 'max-failed-times': 2, 'empty-fallback': 'REJECT',
     }]
     return result

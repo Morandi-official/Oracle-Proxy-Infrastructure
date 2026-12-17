@@ -24,7 +24,7 @@ def fixture():
         "mixed-port": 7890, "bind-address": "127.0.0.1", "allow-lan": False,
         "mode": "rule", "dns": {}, "tun": {"enable": True}, "tcp-concurrent": True,
         "hosts": {host: EXIT}, "rules": [f"DOMAIN,{host},DIRECT", "MATCH,Proxy UDP"],
-        "proxies": [{"name": "Proxy UDP", "type": "wireguard", "server": EXIT, "port": 51820,
+        "proxies": [{"name": "Proxy UDP", "type": "wireguard", "server": EXIT, "port": 51820, "remote-dns-resolve": True,
                      "ip-stack": {"mode": "mips", "congestion-controller": "bbr"}}],
     }, server=EXIT, port=8443, sni="oracle-flclash-relay.invalid", password="fixture", fingerprint="a" * 64)
 
@@ -61,7 +61,7 @@ class Issued095Test(unittest.TestCase):
         admin = Mock()
         admin._ci_profile_id = PROFILE
         admin.api.side_effect = [{"url": AUTO},
-                                 {"profiles": [{"id": PROFILE, "last_used_at": 1}]}]
+                                 {"profiles": [{"id": PROFILE, "last_used_at": int(probe.time.time())}]}]
         with (patch.dict(os.environ, TRIAL="verify", TEST_FLCLASH_WINDOWS_TUN="1"),
               patch.object(sys, "argv", ["probe", "core"]),
               patch.object(probe, "download_profile", side_effect=[fixture(), fixture()]),
@@ -72,6 +72,19 @@ class Issued095Test(unittest.TestCase):
                          ["AUTO_BOTH", "HY2_ONLY", "WG_ONLY", "DOH_SECONDARY"])
         self.assertEqual(len(tun.call_args.args[1]["proxies"]), 2)
         self.assertEqual(admin.api.call_args, call("/api/flclash"))
+
+    def test_failure_still_checks_other_paths_and_rejects_old_handshake(self):
+        admin = Mock()
+        admin._ci_profile_id = PROFILE
+        admin.api.side_effect = [{"url": AUTO}] + 8 * [{"profiles": [{"id": PROFILE, "last_used_at": 1}]}]
+        with (patch.dict(os.environ, TRIAL="verify", TEST_FLCLASH_WINDOWS_TUN="0"),
+              patch.object(sys, "argv", ["probe", "core"]), patch.object(probe.time, "sleep"),
+              patch.object(probe, "download_profile", side_effect=[fixture(), fixture()]),
+              patch.object(probe, "probe", side_effect=[False, False, True, True]) as check,
+              patch("builtins.print"), self.assertRaisesRegex(RuntimeError, "AUTO_BOTH_HY2_ONLY_STALE_HANDSHAKE")):
+            probe.verify_profile(admin, PROFILE, EXIT, 51820)
+        self.assertEqual([c.kwargs["scenario"] for c in check.call_args_list],
+                         ["AUTO_BOTH", "HY2_ONLY", "WG_ONLY", "DOH_SECONDARY"])
 
     def test_comparison_isolates_transports_locally(self):
         with (patch.dict(os.environ, TRIAL="compare"),
@@ -99,6 +112,9 @@ class Issued095Test(unittest.TestCase):
             ("TLS_SETTINGS", lambda p: p["proxies"][0].update({"skip-cert-verify": True})),
             ("PACING", lambda p: p["proxies"][0].update(up="59 Mbps")),
             ("PACING", lambda p: p["proxies"][1].pop("ip-stack")),
+            ("FALLBACK", lambda p: p["proxy-groups"][0].update(url="https://1.1.1.1/cdn-cgi/trace")),
+            ("PROBE_DNS_BYPASS", lambda p: p["hosts"].update({"www.cloudflare.com": "1.1.1.1"})),
+            ("PROBE_DNS_BYPASS", lambda p: p["proxies"][1].update({"remote-dns-resolve": False})),
             ("FALLBACK", lambda p: p["proxy-groups"][0].update({"empty-fallback": "DIRECT"})),
             ("FALLBACK", lambda p: p["proxy-groups"][0]["proxies"].reverse()),
             ("DISTINCT", lambda p: p["proxies"][0].update(password="other")),

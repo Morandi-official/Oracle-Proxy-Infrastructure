@@ -6,7 +6,11 @@ Android 与 Windows 的 [v0.9.5](https://github.com/concord-net/FlClash/tree/deb
 
 管理后台只提供一个订阅链接。新 `auto-link` 和两个历史链接使用不同的凭据。旧链接仅能读取原来的协议，切换时要在原设备上重新复制一次，不能给旧链接追加参数取得另一种协议的密钥。保留历史测速策略仅用于旧链接兼容与对照测试。
 
-在 v0.9.5 内核的 Linux 回环测试中，使用真实 Hysteria2 与 WireGuard 测试对端、受控 TLS 健康检查和新建的 HTTP 请求。停止转发 Hysteria2 报文后约 16.8 秒观察到 WireGuard 响应，恢复后约 12.6 秒观察到 Hysteria2 响应。两路同时中断时请求失败，测试用的直连服务没有收到流量。该测试未开启系统 TUN，不代表用户所在地的切换时间。
+在使用旧版 15 秒 IP 探测的 v0.9.5 内核 Linux 回环测试中，使用真实 Hysteria2 与 WireGuard 测试对端、受控 TLS 健康检查和新建的 HTTP 请求。停止转发 Hysteria2 报文后约 16.8 秒观察到 WireGuard 响应，恢复后约 12.6 秒观察到 Hysteria2 响应。两路同时中断时请求失败，测试用的直连服务没有收到流量。该测试未开启系统 TUN，不代表用户所在地的切换时间。
+
+2026 年 12 月 17 日在隔离回环环境中只让 Hysteria2 的域名请求失败，同时保留 IP 通信、WireGuard 隧道内的 DoH 解析和 HTTPS 证书检查。旧版 15 秒 IP 探测连续 32 秒将两路都判为可用，102 个域名请求全部失败。仅缩至 10 秒仍有 71 个请求连续失败。改用每 10 秒对 `https://www.cloudflare.com/cdn-cgi/trace` 做 HTTPS 探测，在这一轮中约 10.1 秒后新请求经 WireGuard 成功，恢复后约 9.9 秒回到 Hysteria2。测量使用临时测试账号和本地 TLS 证书，不包含真实客户端到 Oracle 的线路。两路共用同一公网 IP、UDP 和探测站点，均不可用时不能提供可用的备用路径。
+
+GitHub 的只读健康检查只核对入口与授权。需要定位故障时，在 main 手动运行 `oracle-health.yml` 并选择 `review_profiles` 查看匿名汇总，再运行 `flclash-issued-profile-check.yml` 测试实际出口。握手标记按账号组汇总，少于两个有效账号时隐藏。WireGuard 握手可能由客户端健康检查触发，不能证明用户网页访问成功。
 
 Hysteria2 v2.7.1 默认只在流量回调拒绝时关闭 QUIC。空闲会话的策略复查失败后，服务端之前只关闭数据流，保活仍可使客户端持续复用失效连接。发布流程校验模块版本和源文件摘要，在隔离的依赖副本中注册关闭当前会话的回调。新连接仍须重新认证，失败时不放行。发布前可在 `ops/flclash-relay` 运行以下回归测试。
 
@@ -59,7 +63,7 @@ WireGuard 使用 `windows-stock/origin` 的临时对端和 HTTP 服务，上传 
 
 在 GitHub Actions 手动运行 `flclash-095-performance.yml`。`issued` 比较直连与自动订阅，`compare` 还会从同一份配置中分别选取 Hysteria2 和 WireGuard 对照。先核对出口，再按方向并发传输六份 4 MiB 数据，计时包含建连。只要有一份不完整就标为 INCOMPLETE。测试使用内核的本地代理端口，不包含系统 TUN 栈。
 
-`flclash-issued-profile-check.yml` 按 Linux、Windows 的顺序验证自动订阅、两条线路和备用 DNS，并在 Windows 检查 TUN 路由。两端均从 v0.9.5 的固定内核提交构建。命令行测试在核验源文件摘要后启用监听和 TUN 初始化，代替 Flutter 完成这两步。测试不涵盖 Android 真机、用户接入网络或 Flutter 界面。
+`flclash-issued-profile-check.yml` 按 Linux、Windows 的顺序验证自动订阅、两条线路和备用 DNS，并在 Windows 对下发的 mixed 栈及模拟应用默认设置的 mips 栈分别检查 TUN 路由、实际出口和退出后的路由恢复。两端均从 v0.9.5 的固定内核提交构建。命令行测试在核验源文件摘要后启用监听和 TUN 初始化，代替 Flutter 完成这两步。测试不涵盖 Android 真机、用户接入网络或 Flutter 界面。
 
 云端测速与兼容性验收串行使用 [固定测试账号](../../docs/github-environments.md#固定测试设备与原生验收隔离) 的同一台设备和地址。每次运行均校验固定绑定，不生成临时设备。2026 年 12 月 15 日，[自动订阅](https://github.com/Morandi-official/Oracle-Proxy-Infrastructure/actions/runs/49480683554) 测得下载 49.39、上传 46.19 Mbps。[另一台云端运行机的对照](https://github.com/Morandi-official/Oracle-Proxy-Infrastructure/actions/runs/49481566591) 测得自动订阅 45.14 / 41.24、单独 Hysteria2 44.32 / 39.49、单独 WireGuard 22.94 / 36.46 Mbps。两次均未达到双向 50 Mbps。
 

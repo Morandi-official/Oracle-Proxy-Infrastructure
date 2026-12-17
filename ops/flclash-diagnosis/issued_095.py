@@ -50,9 +50,11 @@ def validate_automatic(profile, expected, port):
     if ({"up", "down"} & hy.keys() or profile.get("tcp-concurrent") is not True
             or wg.get("ip-stack") != {"mode": "mips", "congestion-controller": "bbr"}):
         raise RuntimeError("UNEXPECTED_AUTOMATIC_PACING")
+    if "www.cloudflare.com" in profile["hosts"] or wg.get("remote-dns-resolve") is not True:
+        raise RuntimeError("UNEXPECTED_PROBE_DNS_BYPASS")
     if profile["proxy-groups"] != [{
         "name": "Proxy UDP", "type": "fallback", "proxies": ["Hysteria2", "WireGuard"],
-        "url": "https://1.1.1.1/cdn-cgi/trace", "interval": 15, "timeout": 5000,
+        "url": "https://www.cloudflare.com/cdn-cgi/trace", "interval": 10, "timeout": 5000,
         "lazy": False, "max-failed-times": 2, "empty-fallback": "REJECT",
     }]:
         raise RuntimeError("UNEXPECTED_AUTOMATIC_FALLBACK")
@@ -91,25 +93,34 @@ def verify_profile(admin, profile_id, expected_exit, listen_port):
     with issued_profile(admin, profile_id, automatic=True) as (url, identity):
         trials = dict(profiles(url, identity, expected_exit, listen_port))
         args = {expected_exit}, "2603:c020:c015:8100::10"
+        failures = []
+        started = int(time.time())
         for label in ("AUTO_BOTH", "HY2_ONLY", "WG_ONLY"):
             if not probe(binary, trials[label], *args, scenario=label):
-                raise RuntimeError("ISSUED_095_" + label + "_FAILED")
+                failures.append(label)
+                print(f"ISSUED_095_{label}=FAIL", flush=True)
+        # A previous run leaves a timestamp on this fixed peer. Require a
+        # handshake from this run before reporting WireGuard as working.
         for _ in range(8):
             rows = admin.api("/api/flclash")["profiles"]
-            if any(row["id"] == identity and row.get("last_used_at") for row in rows):
+            if any(row["id"] == identity and type(row.get("last_used_at")) is int
+                   and started - 5 <= row["last_used_at"] <= time.time() + 5 for row in rows):
+                print("ISSUED_095_RECENT_WG_HANDSHAKE=PASS", flush=True)
                 break
             time.sleep(2)
         else:
-            raise RuntimeError("ISSUED_PROFILE_HANDSHAKE_NOT_OBSERVED")
-        if os.environ.get("TEST_FLCLASH_WINDOWS_TUN") == "1":
-            if not probe_tun(binary, deepcopy(trials["AUTO_BOTH"]), expected_exit):
-                raise RuntimeError("ISSUED_PROFILE_WINDOWS_TUN_FAILED")
+            failures.append("STALE_HANDSHAKE")
         backup = deepcopy(trials["WG_ONLY"])
         resolvers = ["https://127.0.0.1:1/dns-query", "https://dns.google/dns-query"]
         backup["dns"].update({"nameserver": resolvers, "proxy-server-nameserver": resolvers})
         backup["proxies"][0]["dns"] = resolvers
         if not probe(binary, backup, *args, scenario="DOH_SECONDARY"):
-            raise RuntimeError("ISSUED_PROFILE_SECONDARY_DOH_FAILED")
+            failures.append("DOH_SECONDARY")
+        if os.environ.get("TEST_FLCLASH_WINDOWS_TUN") == "1":
+            if not probe_tun(binary, deepcopy(trials["AUTO_BOTH"]), expected_exit):
+                failures.append("WINDOWS_TUN")
+        if failures:
+            raise RuntimeError("ISSUED_095_FAILED_" + "_".join(failures))
         print("PRODUCTION_AUTOMATIC_095_AND_FALLBACK=PASS", flush=True)
 
 

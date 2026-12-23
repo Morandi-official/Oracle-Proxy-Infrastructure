@@ -34,6 +34,7 @@ class IngressAccessTests(SimpleTestCase):
   self.assertEqual(tuned['proxy-groups'],[dict(after['proxy-groups'][0],**{'max-failed-times':2})])
   self.assertTrue(tuned['tcp-concurrent'])
   self.assertEqual([p.pop('ip-stack') for p in tuned['proxies']],[{'mode':'mips','congestion-controller':'bbr'}]*2)
+  self.assertEqual([p.pop('dialer-proxy') for p in tuned['proxies']],['DIRECT']*2)
   self.assertEqual(tuned['proxies'],after['proxies'])
   self.assertEqual({node['server'] for node in before['proxies']},{PRIMARY,BACKUP})
   self.assertTrue(all(node['private-key']==private for node in before['proxies']+after['proxies']))

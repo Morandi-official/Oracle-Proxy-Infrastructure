@@ -164,6 +164,13 @@ def configuration(row,state,peer,private_key,*,android_0896=False,cn_direct=Fals
         # The v0.9.5 core's userspace TCP sender defaults to CUBIC. BBR
         # paces uploads across the tunnel without setting a fixed line rate.
         node['ip-stack'] = {'mode': 'mips', 'congestion-controller': 'bbr'}
+        # Track only the encrypted socket to the fixed server. FlClash's
+        # close-all step can then retire a stale binding on network change.
+        node['dialer-proxy'] = 'DIRECT'
+        # An IPv6 TCP handshake can win the race even if data then stalls.
+        # Prefer IPv4 destinations inside the tunnel without removing IPv6.
+        if v6:
+            node['ip-version'] = 'ipv4-prefer'
     catalog=endpoint_config.read();keys=state.get('endpoint_public_keys',{})
     if catalog and catalog['backup']['public_ipv4'] is not None and keys.get('backup'):
         user=next(u for u in state['users'] if u['id']==str(row.account_id))

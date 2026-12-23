@@ -17,16 +17,18 @@ PROFILE = "00000000-0000-4000-8000-000000000001"
 LINK = f"{probe.BASE}/api/flclash/import/{PROFILE}/{'a' * 43}/profile.yaml"
 AUTO = LINK + "?transport=auto"
 SCENARIOS = ["AUTO_BOTH", "HY2_ONLY", "WG_ONLY", "ANDROID_AUTO", "ANDROID_HY2_ONLY",
-             "ANDROID_WG_ONLY", "ANDROID_FAILOVER", "DOH_SECONDARY"]
+             "ANDROID_WG_ONLY", "ANDROID_FAILOVER", "ANDROID_WG_FAILOVER", "DOH_SECONDARY"]
 
 
 def fixture(*, android=False, ipv6=False, route6=False):
     host = urlsplit(probe.BASE).hostname
     wg = {"name": "Proxy UDP", "type": "wireguard", "server": EXIT, "port": 51820,
+          "dialer-proxy": "DIRECT",
           "private-key": "synthetic-key", "remote-dns-resolve": True, "mtu": 1280,
           "allowed-ips": ["0.0.0.0/0"], "ip-stack": {"mode": "mips", "congestion-controller": "bbr"}}
     if ipv6:
         wg["ipv6"] = "2001:db8::1"
+        wg["ip-version"] = "ipv4-prefer"
     if route6:
         wg["allowed-ips"].append("::/0")
     return with_relay_fallback({
@@ -76,13 +78,15 @@ class Issued095Test(unittest.TestCase):
         admin._ci_profile_id = PROFILE
         admin.api.side_effect = [{"url": AUTO},
                                  {"profiles": [{"id": PROFILE, "last_used_at": int(probe.time.time())}]}]
-        with (patch.dict(os.environ, TRIAL="verify", TEST_FLCLASH_WINDOWS_TUN="1"),
+        with (patch.dict(os.environ, TRIAL="verify", TEST_FLCLASH_WINDOWS_TUN="1", WG_CONTINUITY="0"),
+              patch.object(probe, "check_continuity") as continuity,
               patch.object(sys, "argv", ["probe", "core"]),
               patch.object(probe, "download_profile", side_effect=responses()) as download,
               patch.object(probe, "probe", return_value=True) as check,
               patch.object(probe, "probe_tun", return_value=True) as tun, patch("builtins.print")):
             probe.verify_profile(admin, PROFILE, EXIT, 51820)
         self.assertEqual([c.kwargs["scenario"] for c in check.call_args_list], SCENARIOS)
+        continuity.assert_not_called()
         self.assertEqual(download.call_count, 2)
         self.assertEqual(admin.api.call_args_list, [
             call("/api/flclash/" + PROFILE, {"action": "auto-link"}), call("/api/flclash"),
@@ -99,6 +103,12 @@ class Issued095Test(unittest.TestCase):
         self.assertEqual(failover["proxy-groups"][0]["url"], "https://unavailable.invalid/")
         self.assertEqual(failover["proxy-groups"][1], mobile["proxy-groups"][1])
         self.assertEqual(failover["rules"], mobile["rules"])
+        reverse = trials["ANDROID_WG_FAILOVER"]
+        self.assertEqual(reverse["proxies"][1]["server"], "127.0.0.1")
+        self.assertEqual(reverse["proxies"][0], mobile["proxies"][0])
+        self.assertEqual(reverse["proxy-groups"][0]["proxies"], ["WireGuard"])
+        self.assertEqual(reverse["proxy-groups"][1], mobile["proxy-groups"][1])
+        self.assertEqual(reverse["rules"], mobile["rules"])
         for index, label in enumerate(("ANDROID_HY2_ONLY", "ANDROID_WG_ONLY")):
             trial = trials[label]
             node = mobile["proxies"][index]
@@ -108,6 +118,37 @@ class Issued095Test(unittest.TestCase):
             self.assertEqual(group, dict(mobile["proxy-groups"][0], proxies=[node["name"]]))
             self.assertIs(trial["tun"]["enable"], False)
 
+    def test_continuity_uses_only_the_existing_android_wireguard_peer(self):
+        admin = Mock()
+        admin._ci_profile_id = PROFILE
+        admin.api.side_effect = [{"url": AUTO},
+                                 {"profiles": [{"id": PROFILE, "last_used_at": int(probe.time.time())}]}]
+        with (patch.dict(os.environ, TRIAL="verify", TEST_FLCLASH_WINDOWS_TUN="0", WG_CONTINUITY="1"),
+              patch.object(sys, "argv", ["probe", "core"]),
+              patch.object(probe, "download_profile", side_effect=responses(ipv6=True, route6=True)),
+              patch.object(probe, "probe", return_value=True) as check,
+              patch.object(probe, "check_continuity") as continuity, patch("builtins.print")):
+            probe.verify_profile(admin, PROFILE, EXIT, 51820)
+        trial = next(c for c in check.call_args_list if c.kwargs["scenario"] == "ANDROID_WG_ONLY")
+        continuity.assert_called_once_with(*trial.args[:2], EXIT, admin, PROFILE)
+
+    def test_windows_continuity_rejects_failure_of_isolated_wireguard_tun(self):
+        admin = Mock()
+        admin._ci_profile_id = PROFILE
+        admin.api.side_effect = [{"url": AUTO},
+                                 {"profiles": [{"id": PROFILE, "last_used_at": int(probe.time.time())}]}]
+        with (patch.dict(os.environ, TRIAL="verify", TEST_FLCLASH_WINDOWS_TUN="1", WG_CONTINUITY="1"),
+              patch.object(sys, "argv", ["probe", "core"]),
+              patch.object(probe, "download_profile", side_effect=responses()),
+              patch.object(probe, "probe", return_value=True) as check,
+              patch.object(probe, "probe_tun", side_effect=[True, False]) as tun,
+              patch.object(probe, "check_continuity") as continuity, patch("builtins.print"),
+              self.assertRaisesRegex(RuntimeError, "FAILED_WINDOWS_WG_TUN")):
+            probe.verify_profile(admin, PROFILE, EXIT, 51820)
+        trials = {c.kwargs["scenario"]: c.args[1] for c in check.call_args_list}
+        self.assertEqual([c.args[1] for c in tun.call_args_list], [trials["AUTO_BOTH"], trials["WG_ONLY"]])
+        continuity.assert_not_called()
+
     def test_failure_still_checks_other_paths_and_rejects_old_handshake(self):
         admin = Mock()
         admin._ci_profile_id = PROFILE
@@ -115,7 +156,7 @@ class Issued095Test(unittest.TestCase):
         with (patch.dict(os.environ, TRIAL="verify", TEST_FLCLASH_WINDOWS_TUN="0"),
               patch.object(sys, "argv", ["probe", "core"]), patch.object(probe.time, "sleep"),
               patch.object(probe, "download_profile", side_effect=responses()),
-              patch.object(probe, "probe", side_effect=[False, False, True, True, False, True, True, True]) as check,
+              patch.object(probe, "probe", side_effect=[False, False, True, True, False, True, True, True, True]) as check,
               patch("builtins.print"), self.assertRaisesRegex(
                   RuntimeError, "AUTO_BOTH_HY2_ONLY_ANDROID_HY2_ONLY_STALE_HANDSHAKE")):
             probe.verify_profile(admin, PROFILE, EXIT, 51820)
@@ -161,6 +202,14 @@ class Issued095Test(unittest.TestCase):
                   self.assertRaisesRegex(RuntimeError, "DISTINCT")):
                 list(probe.profiles(AUTO, PROFILE, EXIT, 51820))
 
+    def test_rejects_missing_dual_stack_preference_on_either_platform(self):
+        for platform in (0, 1):
+            pair = responses(ipv6=True, route6=True)
+            pair[platform]["proxies"][1].pop("ip-version")
+            with (self.subTest(platform=platform), patch.object(probe, "download_profile", side_effect=pair),
+                  self.assertRaisesRegex(RuntimeError, "WG_ADDRESS_PREFERENCE")):
+                list(probe.profiles(AUTO, PROFILE, EXIT, 51820))
+
     def test_windows_transport_must_not_receive_mobile_overrides(self):
         for index, change in ((0, {"handshake-timeout": 5}), (1, {"mtu": 1200})):
             pair = responses()
@@ -182,6 +231,9 @@ class Issued095Test(unittest.TestCase):
             ("TLS_SETTINGS", lambda p: p["proxies"][0].update({"skip-cert-verify": True})),
             ("PACING", lambda p: p["proxies"][0].update(up="59 Mbps")),
             ("PACING", lambda p: p["proxies"][1].pop("ip-stack")),
+            ("CARRIER_DIALER", lambda p: p["proxies"][1].pop("dialer-proxy")),
+            ("CARRIER_DIALER", lambda p: p["proxies"][1].update({"dialer-proxy": "Proxy UDP"})),
+            ("CARRIER_DIALER", lambda p: p["proxies"][0].update({"dialer-proxy": "DIRECT"})),
             ("FALLBACK", lambda p: p["proxy-groups"][0].update(url="https://1.1.1.1/cdn-cgi/trace")),
             ("PROBE_DNS_BYPASS", lambda p: p["hosts"].update({"www.cloudflare.com": "1.1.1.1"})),
             ("PROBE_DNS_BYPASS", lambda p: p["hosts"].update({"www.gstatic.com": "1.1.1.1"})),
@@ -192,6 +244,7 @@ class Issued095Test(unittest.TestCase):
             ("FALLBACK", lambda p: p["proxy-groups"][1].update(url=p["proxy-groups"][0]["url"])),
             ("FALLBACK", lambda p: p["proxy-groups"][1].update({"empty-fallback": "DIRECT"})),
             ("FALLBACK", lambda p: p["proxy-groups"][1]["proxies"].reverse()),
+            ("FALLBACK", lambda p: p["proxy-groups"][1]["proxies"].pop()),
             ("FALLBACK", lambda p: p["proxy-groups"].pop()),
             ("ROUTING", lambda p: p["rules"].__setitem__(-1, "MATCH,Proxy UDP")),
             ("DISTINCT", lambda p: p["proxies"][0].pop("handshake-timeout")),

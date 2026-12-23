@@ -118,12 +118,12 @@ def with_relay_fallback(base, *, prefer_backup=False, android_0896=False, androi
         # immediately reverting on the first good sample from a flapping path.
         # Multi-ingress configurations retain the operator's existing order.
         result['proxy-groups'][0].update(type='url-test', interval=8, timeout=4500, tolerance=650)
-        # Check the selected path against a second origin with the *same*
-        # WireGuard adapter as backup. If both second-origin probes fail,
-        # v0.9.5 fallback uses its first candidate (the original group).
+        # The selector may still be using a stale WireGuard path. Reference
+        # both existing adapters so either path can rescue the other before
+        # the selector refreshes. Never start a second peer with the same key.
         result['proxy-groups'].append({
-            'name': 'Mobile Auto', 'type': 'fallback', 'proxies': [_NODE_NAME, 'WireGuard'],
-            'url': 'https://www.gstatic.com/generate_204', 'interval': 6, 'timeout': 4000,
+            'name': 'Mobile Auto', 'type': 'fallback', 'proxies': [_NODE_NAME, 'WireGuard', 'Hysteria2'],
+            'url': 'https://www.gstatic.com/generate_204', 'interval': 5, 'timeout': 3600,
             'hidden': True, 'lazy': True, 'max-failed-times': 2, 'empty-fallback': 'REJECT',
         })
         result['rules'][-1] = 'MATCH,Mobile Auto'

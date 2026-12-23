@@ -1,6 +1,11 @@
 name: Verify a production-issued FlClash profile
 on:
   workflow_dispatch:
+    inputs:
+      wg_continuity:
+        type: boolean
+        description: Check WireGuard across a rekey on Linux and isolate it under Windows TUN
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -43,6 +48,7 @@ jobs:
       - name: Check the dedicated fixed profile and both of its transports
         env:
           TRIAL: verify
+          WG_CONTINUITY: ${{ inputs.wg_continuity && '1' || '0' }}
           ADMIN_LOCAL_ACCEPTANCE_USERNAME: ${{ secrets.ORACLE_ADMIN_LOCAL_USERNAME }}
           ADMIN_LOCAL_ACCEPTANCE_PASSWORD: ${{ secrets.ORACLE_ADMIN_LOCAL_PASSWORD }}
         run: python3 ops/flclash-diagnosis/issued_095.py "$RUNNER_TEMP/core-095"
@@ -88,4 +94,5 @@ jobs:
           ADMIN_LOCAL_ACCEPTANCE_USERNAME: ${{ secrets.ORACLE_ADMIN_LOCAL_USERNAME }}
           ADMIN_LOCAL_ACCEPTANCE_PASSWORD: ${{ secrets.ORACLE_ADMIN_LOCAL_PASSWORD }}
           TEST_FLCLASH_WINDOWS_TUN: '1'
+          WG_CONTINUITY: ${{ inputs.wg_continuity && '1' || '0' }}
         run: python ops/flclash-diagnosis/issued_095.py "$env:RUNNER_TEMP/core-095.exe"

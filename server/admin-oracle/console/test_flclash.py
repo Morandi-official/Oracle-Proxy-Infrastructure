@@ -118,6 +118,8 @@ class FlClashTests(TestCase):
    expected=json.loads(baseline.content)
    expected['tcp-concurrent']=True
    expected['proxies'][0]['ip-stack']={'mode':'mips','congestion-controller':'bbr'}
+   expected['proxies'][0]['ip-version']='ipv4-prefer'
+   expected['proxies'][0]['dialer-proxy']='DIRECT'
    for platform in ('android','windows'):
     headers={'User-Agent':f'FlClash/v0.9.5 clash-verge Platform/{platform}'}
     with self.subTest(platform=platform,options=options):
@@ -185,13 +187,15 @@ class FlClashTests(TestCase):
     self.assertFalse({'up','down','private-key'} & hy.keys())
     self.assertEqual(wg['private-key'],flclash.material(row)['private_key'])
     self.assertEqual(wg['ip-stack']['congestion-controller'],'bbr')
+    self.assertEqual(wg['ip-version'],'ipv4-prefer')
+    self.assertEqual(wg['dialer-proxy'],'DIRECT')
     self.assertEqual(wg['mtu'],1280)
     self.assertIn('::/0',wg['allowed-ips'])
     group,*extra=data['proxy-groups']
     if platform=='android':
      self.assertEqual(hy['handshake-timeout'],5)
-     self.assertEqual(extra,[{'name':'Mobile Auto','type':'fallback','proxies':['Proxy UDP','WireGuard'],
-        'url':'https://www.gstatic.com/generate_204','interval':6,'timeout':4000,'hidden':True,'lazy':True,
+     self.assertEqual(extra,[{'name':'Mobile Auto','type':'fallback','proxies':['Proxy UDP','WireGuard','Hysteria2'],
+        'url':'https://www.gstatic.com/generate_204','interval':5,'timeout':3600,'hidden':True,'lazy':True,
         'max-failed-times':2,'empty-fallback':'REJECT'}])
      self.assertNotIn('www.gstatic.com',data['hosts'])
     else:
@@ -235,6 +239,8 @@ class FlClashTests(TestCase):
     data=json.loads(response.content)
     hy,wg=data['proxies']
     self.assertEqual(wg['allowed-ips'],['0.0.0.0/0'])
+    self.assertNotIn('ip-version',wg)
+    self.assertEqual(wg.get('dialer-proxy'),'DIRECT' if 'v0.9.5' in ua else None)
     self.assertEqual(wg['mtu'],1200 if android else 1280)
     self.assertEqual(wg['private-key'],flclash.material(row)['private_key'])
     self.assertEqual(len(data['proxy-groups']),2 if android else 1)

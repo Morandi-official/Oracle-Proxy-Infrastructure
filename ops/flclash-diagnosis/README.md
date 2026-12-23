@@ -15,13 +15,23 @@ Android 与 Windows 的 [v0.9.5](https://github.com/concord-net/FlClash/tree/deb
 更新时用默认的 `FlClash/v0.9.5 clash-verge Platform/android`。服务端按 User-Agent 区分响应，保留用户原有的配置链接、节点密钥、授权和计费。Windows 保持原来的优先顺序。安卓使用以下策略。
 
 - `Proxy UDP` 用 `url-test` 每 8 秒通过两个协议探测 Cloudflare 域名。超时 4.5 秒，容差 650 毫秒，减少短时故障后立即切回。这是选路容差，无法将网络时延限制在 650 毫秒内。
-- 隐藏的 `Mobile Auto` 在启动时和活跃时每 6 秒用 `www.gstatic.com` 检查当前选择和原有 WireGuard 节点。超时 4 秒。该站点两路均失败时内核仍尝试第一个候选 `Proxy UDP`。没有新增 WireGuard 实例或直连后备。额外探测会增加流量和电量开销。
+- 隐藏的 `Mobile Auto` 在启动时和活跃时每 5 秒用 `www.gstatic.com` 检查当前选择、原有 WireGuard 和 Hysteria2 节点。超时 3.6 秒。该站点两路均失败时内核仍尝试第一个候选 `Proxy UDP`。没有新增 WireGuard 实例或直连后备。额外探测会增加流量和电量开销。
 - Hysteria2 设置 5 秒握手超时，以共享进行中的握手。纯 IPv4 WireGuard 的 MTU 调为 1200，双栈保持 1280。Android 系统 VPN 的 MTU 由应用自身决定。
 - `ANDROID_FAILOVER` 仅在临时执行器内将 Hysteria2 指向本机无响应 UDP 套接字，并把第一组探测目标换成无效域名。保留第二组的实际域名和真实 WireGuard 对端，核对 IP、域名两种 HTTPS 请求的 Oracle 出口。线上对端不受故障模拟影响。
 
-在 v0.9.5 内核和本机受控双端上，双向各增加 150 毫秒时延，使用受控 TLS 和隧道内 DoH，每 0.5 秒新建一个请求，请求超时 3.5 秒。于启动后 4.2、7.7、11、14.4 秒分别注入故障，比较原版十秒单站点策略和安卓新配置。Hysteria2 连续断开 18 秒时，四轮首个新请求通过 WireGuard 成功返回平均从 12.03 秒缩短到 6.03 秒，36 秒观察窗中失败从 89/288 降到 41/288。前 40 秒每 13 秒中断 6 秒时，49 秒观察窗中失败从 94/392 降到 32/392。模拟期间 WireGuard 始终可用，不代表手机实测，也不涵盖两个协议同时断网的情况。
+在 v0.9.5 内核和本机受控双端上，双向各增加 150 毫秒时延，使用受控 TLS 和隧道内 DoH，每 0.5 秒新建一个请求，请求超时 3.5 秒。于启动后 4.2、7.7、11、14.4 秒分别注入故障，比较原版十秒单站点策略和 12 月 17 日安卓配置（第二站间隔 6 秒）。Hysteria2 连续断开 18 秒时，四轮首个新请求通过 WireGuard 成功返回平均从 12.03 秒缩短到 6.03 秒，36 秒观察窗中失败从 89/288 降到 41/288。前 40 秒每 13 秒中断 6 秒时，49 秒观察窗中失败从 94/392 降到 32/392。模拟期间 WireGuard 始终可用，不代表手机实测，也不涵盖两个协议同时断网的情况。
+
+### WireGuard 断线与切网测试
+
+Android 和 Windows v0.9.5 使用 `dialer-proxy: DIRECT` 追踪到服务器的 WireGuard 加密 UDP 套接字。网站流量继续按原有规则走隧道。Android 切换首选网络时调用 `handleResetNetwork`，会关闭追踪到的连接。Windows 的网络变更通知只刷新 DNS 和探测状态。双栈节点使用 `ip-version: ipv4-prefer` 降低 IPv6 握手成功而传输停滞时的影响。此设置不会修复外层 UDP 丢包。
+
+在 v0.9.5 内核回环环境中，模拟旧 UDP 源端口失效和 Android 关闭连接，阻断 Hysteria2 后测试 IPv4、双栈 IPv6 数据停滞和仅有 AAAA 记录的站点。每种场景切换 4 次，12 次首次域名请求均通过 WireGuard。仅有 AAAA 记录的网站仍需要可用的 IPv6 路径。
+
+另在约 300 毫秒往返的回环环境下，先仅允许 WireGuard 工作，再同时恢复 Hysteria2、阻断 WireGuard 22 秒。四轮从不同时间点开始，每 0.5 秒发起一个新请求，超时 3.5 秒。与 12 月 17 日配置相比，31 秒观察窗内失败从 72/248 降至 42/248，首个 Hysteria2 成功响应平均从 9.30 秒缩短至 5.55 秒。仅代表模拟结果。
 
 ### 线上检查与回滚范围
+
+`ANDROID_WG_FAILOVER` 只在执行器临时配置里将 WireGuard 指向本地无响应端口，并让第一组选路停留在 WireGuard，要求第二组经 Hysteria2 访问真实出口。勾选 `wg_continuity` 可在 Linux 单独保持 Android WireGuard 核心运行 140 秒，分 6 轮核对 IP 与域名的 HTTPS 出口，并要求固定设备产生新的握手。Windows 另在仅启用 WireGuard 的条件下复测两种 TUN 设置。两端串行复用固定测试设备。
 
 GitHub 的只读健康检查只核对入口与授权。需要定位故障时，在 main 手动运行 `oracle-health.yml` 并选择 `review_profiles` 查看匿名汇总，再运行 `flclash-issued-profile-check.yml` 测试实际出口。握手标记按账号组汇总，少于两个有效账号时隐藏。WireGuard 握手可能由客户端健康检查触发，不能证明用户网页访问成功。
 

@@ -14,12 +14,13 @@ from giant import public_address
 from issued_profile import BASE, download_profile, probe, probe_tun
 from test_account import issued_profile, main
 from throughput import DIRECT, HOST, PROXY, running_core, transfer, verify_exit
+from wg_continuity import check_continuity
 
 
 MOBILE_SELECTION = {"type": "url-test", "interval": 8, "timeout": 4500, "tolerance": 650}
 MOBILE_GROUP = {
-    "name": "Mobile Auto", "type": "fallback", "proxies": ["Proxy UDP", "WireGuard"],
-    "url": "https://www.gstatic.com/generate_204", "interval": 6, "timeout": 4000,
+    "name": "Mobile Auto", "type": "fallback", "proxies": ["Proxy UDP", "WireGuard", "Hysteria2"],
+    "url": "https://www.gstatic.com/generate_204", "interval": 5, "timeout": 3600,
     "hidden": True, "lazy": True, "max-failed-times": 2, "empty-fallback": "REJECT",
 }
 
@@ -63,6 +64,10 @@ def validate_automatic(profile, expected, port, *, android=False):
         raise RuntimeError("UNEXPECTED_AUTOMATIC_PACING")
     if not android and ("handshake-timeout" in hy or wg.get("mtu") != 1280):
         raise RuntimeError("UNEXPECTED_WINDOWS_TRANSPORT")
+    if wg.get("ip-version") != ("ipv4-prefer" if wg.get("ipv6") else None):
+        raise RuntimeError("UNEXPECTED_WG_ADDRESS_PREFERENCE")
+    if wg.get("dialer-proxy") != "DIRECT" or "dialer-proxy" in hy:
+        raise RuntimeError("UNEXPECTED_CARRIER_DIALER")
     # Only the subscription origin and the DoH bootstrap may be pinned.
     # This also excludes wildcard hosts that would bypass either DNS probe.
     if profile["hosts"].keys() - {admin_host, "dns.google"} or wg.get("remote-dns-resolve") is not True:
@@ -153,6 +158,13 @@ def verify_profile(admin, profile_id, expected_exit, listen_port):
             mobile["proxy-groups"][0]["url"] = "https://unavailable.invalid/"
             if not probe(binary, mobile, *args, scenario="ANDROID_FAILOVER"):
                 failures.append("ANDROID_FAILOVER")
+            # Reproduce an inner selector stuck on a failed WireGuard path.
+            # Only a separate reference to the existing relay can recover.
+            reverse = deepcopy(trials["ANDROID_AUTO"])
+            reverse["proxies"][1].update(server="127.0.0.1", port=sink.getsockname()[1])
+            reverse["proxy-groups"][0]["proxies"] = ["WireGuard"]
+            if not probe(binary, reverse, *args, scenario="ANDROID_WG_FAILOVER"):
+                failures.append("ANDROID_WG_FAILOVER")
         # A previous run leaves a timestamp on this fixed peer. Require a
         # handshake from this run before reporting WireGuard as working.
         for _ in range(8):
@@ -170,11 +182,20 @@ def verify_profile(admin, profile_id, expected_exit, listen_port):
         backup["proxies"][0]["dns"] = resolvers
         if not probe(binary, backup, *args, scenario="DOH_SECONDARY"):
             failures.append("DOH_SECONDARY")
-        if os.environ.get("TEST_FLCLASH_WINDOWS_TUN") == "1":
+        windows = os.environ.get("TEST_FLCLASH_WINDOWS_TUN") == "1"
+        if windows:
             if not probe_tun(binary, deepcopy(trials["AUTO_BOTH"]), expected_exit):
                 failures.append("WINDOWS_TUN")
         if failures:
             raise RuntimeError("ISSUED_095_FAILED_" + "_".join(failures))
+        if os.environ.get("WG_CONTINUITY") == "1":
+            if windows:
+                print("WINDOWS_TUN_WG_ONLY=START", flush=True)
+                if not probe_tun(binary, deepcopy(trials["WG_ONLY"]), expected_exit):
+                    raise RuntimeError("ISSUED_095_FAILED_WINDOWS_WG_TUN")
+                print("WINDOWS_TUN_WG_ONLY=PASS", flush=True)
+            else:
+                check_continuity(binary, trials["ANDROID_WG_ONLY"], expected_exit, admin, identity)
         print("PRODUCTION_AUTOMATIC_095_AND_FALLBACK=PASS", flush=True)
 
 

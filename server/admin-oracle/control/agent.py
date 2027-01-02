@@ -392,6 +392,11 @@ class Engine:
                 addresses = ipv6_addresses.dual_addresses(stored, observation['networks'])
                 current = observation['peers'].get(device['key'])
                 if addresses != stored or current is None or set(current['allowed_ips']) != set(addresses):
+                    # Ingress intentionally removes inactive peers. Only repair
+                    # drift for a currently eligible owner, including on wg0 alone.
+                    user = self.db.execute('SELECT * FROM users WHERE id=?', (device['user_id'],)).fetchone()
+                    if not user or self.reason(user) != 'active':
+                        continue
                     occupied = [ipaddress.ip_network(ip) for key, peer in observation['peers'].items() if key != device['key'] for ip in peer['allowed_ips']]
                     occupied.extend(ipaddress.ip_network(ip) for row in self.db.execute('SELECT addresses FROM devices WHERE key!=?', (device['key'],)) for ip in json.loads(row[0]))
                     if any(ipaddress.ip_network(ip).overlaps(other) for ip in addresses for other in occupied if ipaddress.ip_network(ip).version==other.version):
@@ -430,7 +435,10 @@ class Engine:
                             delta[field] = (counter[field] - old[field] if old and old['boot'] == observation['boot'] and
                                             counter[field] >= old[field] else counter[field] if old else 0)
                         if old and (old['boot'] != observation['boot'] or any(counter[f] < old[f] for f in ('rx','tx'))):
-                            self.set('accounting_gaps', self.get('accounting_gaps') + 1)
+                            # A re-created peer can restart its counters while
+                            # the VNIC-based server budget is still continuous.
+                            if kind == 'nic':
+                                self.set('accounting_gaps', self.get('accounting_gaps') + 1)
                             self.db.execute('INSERT OR IGNORE INTO usage_history_gaps VALUES (?,?)',(min(old_sample,now),max(old_sample,now)+1))
                         self.db.execute('INSERT OR REPLACE INTO counters VALUES (?,?,?,?)',
                                         (kind+':'+key, counter['rx'], counter['tx'], observation['boot']))

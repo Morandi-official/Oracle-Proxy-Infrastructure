@@ -66,6 +66,7 @@ jobs:
     timeout-minutes: 18
     environment: oracle-ops
     outputs:
+      policy_updated: ${{ steps.execute.outputs.policy_updated }}
       operation: ${{ needs.plan.outputs.operation }}
       ci_retirement: ${{ needs.plan.outputs.ci_retirement }}
       enrollment_console: ${{ needs.plan.outputs.enrollment_console }}
@@ -140,6 +141,9 @@ jobs:
             configure
           else
             run_project "$OPERATION $REVISION"
+          fi
+          if grep -Fxq 'PROJECT_POLICY_PATCH=ACTIVE' "$operation_log"; then
+            echo "policy_updated=true" >> "$GITHUB_OUTPUT"
           fi
           bootstrap_browser=$(sed -n 's/^ADMIN_BOOTSTRAP_BROWSER=\(READY\|CHANGED\|NOT_LOCAL\)$/\1/p' "$operation_log" | tail -n 1)
           echo "bootstrap_browser=${bootstrap_browser:-UNKNOWN}" >> "$GITHUB_OUTPUT"
@@ -244,3 +248,16 @@ jobs:
           set -euo pipefail
           python3 -m unittest discover -s ops/release-links -p 'test_*.py' -v
           python3 ops/release-links/update_release_links.py
+
+  # Run once on a confirmed controller update, never on inspection or a no-op.
+  verify-flclash-after-update:
+    needs: operations
+    if: needs.operations.outputs.policy_updated == 'true'
+    uses: ./.github/workflows/flclash-095-performance.yml
+    with:
+      trial: compare
+    secrets:
+      ORACLE_CI_OPS_KEY: ${{ secrets.ORACLE_CI_OPS_KEY }}
+      ORACLE_CI_KNOWN_HOSTS: ${{ secrets.ORACLE_CI_KNOWN_HOSTS }}
+      ORACLE_ADMIN_LOCAL_USERNAME: ${{ secrets.ORACLE_ADMIN_LOCAL_USERNAME }}
+      ORACLE_ADMIN_LOCAL_PASSWORD: ${{ secrets.ORACLE_ADMIN_LOCAL_PASSWORD }}

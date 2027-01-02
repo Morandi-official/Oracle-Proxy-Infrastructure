@@ -150,6 +150,43 @@ class FlClashTests(TestCase):
   self.assertIn('(DST-PORT,8443)',alternate['rules'][0])
   self.assertEqual(alternate['rules'][-1],default['rules'][0])
   self.assertEqual(json.loads(self.download(url+'?udp=443&routing=direct').content),default)
+ def test_browser_files_match_native_subscription_and_reuse_one_identity(self):
+  self.create()
+  row=FlClashProfile.objects.get()
+  url=self.post(f'/api/flclash/{row.pk}',{'action':'auto-link'}).json()['url']
+  options={'server':'192.0.2.42','port':8443,'sni':'oracle-flclash-relay.invalid','fingerprint':'a'*64}
+  for relay in (None,(options,bytes(range(32)))):
+   with patch.object(flclash,'relay_settings',return_value=relay):
+    for platform in ('windows','android'):
+     native=Client().get(url,secure=True,headers={'User-Agent':f'FlClash/v0.9.5 clash-verge Platform/{platform}'})
+     file=Client().get(url+'&file='+platform+'-095',secure=True,headers={'User-Agent':'Mozilla/5.0'})
+     self.assertEqual(file.status_code,200)
+     self.assertTrue(file.content==native.content)
+     self.assertTrue(json.loads(file.content)['tcp-concurrent'])
+     self.assertEqual(self.download(url+'&file=generic').content,self.download(url).content)
+    self.assertEqual(self.download(url+'&file=typo').status_code,400)
+    self.assertEqual(self.download(url+'&file=android-095&file=generic').status_code,400)
+    self.assertEqual(self.download(self.link(row.pk)+'?transport=auto&file=android-095').status_code,404)
+  self.assertEqual(self.calls.count('peer.enroll'),1)
+
+ def test_expired_enforcement_or_missing_peer_pauses_export_without_revocation(self):
+  self.create()
+  row=FlClashProfile.objects.get()
+  url=self.link(row.pk)
+  for missing in (False, True):
+   snapshot=self.engine.snapshot()
+   if missing:
+    next(p for p in snapshot['peers'] if p['public_key']==row.public_key)['present']=False
+   else:
+    snapshot['enforced_at']=int(time.time())-25
+   with patch.object(flclash.control,'call',return_value=snapshot):
+    self.assertEqual(self.client.get('/api/flclash',secure=True).json()['profiles'][0]['status'],'blocked')
+    self.assertEqual(self.download(url).status_code,503)
+    self.assertEqual(self.post(f'/api/flclash/{row.pk}',{'action':'auto-link'}).status_code,400)
+    if not missing:self.assertEqual(self.create().json()['error'],'CONTROL_SERVICE_UNAVAILABLE')
+  self.assertEqual(self.download(url).status_code,200)
+  self.assertEqual(FlClashProfile.objects.count(),1)
+
  def test_automatic_link_is_scoped_revocable_and_uses_one_device(self):
   self.create();row=FlClashProfile.objects.get();path=f'/api/flclash/{row.pk}'
   original=self.link(row.pk)

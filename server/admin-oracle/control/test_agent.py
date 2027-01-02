@@ -66,6 +66,51 @@ class PolicyTests(unittest.TestCase):
   self.engine.tick()
   self.assertEqual(self.driver.value['peers'][KEY3]['allowed_ips'],addresses)
   self.assertEqual(self.engine.device_count(user['id']),1)
+ def test_ingress_policy_removal_does_not_trigger_repair_on_each_tick(self):
+  user=self.user(ingress_access='both')
+  self.request('peer.create',{'public_key':KEY3,'user_id':user['id'],'name':'Owned device'})
+  addresses=self.driver.value['peers'][KEY3]['allowed_ips'][:]
+  def apply_ingress(plan):
+   for peer in plan:
+    key=peer['public_key']
+    if not peer['active']:self.driver.remove_peer(key)
+    elif key not in self.driver.value['peers']:self.driver.add_peer(key,peer['addresses'])
+  self.driver.ingress_peers=apply_ingress
+  for policy in ({'enabled':False},{'expires_at':self.clock[0]},{'quota_bytes':0}):
+   with self.subTest(policy=policy):
+    self.user(id=user['id'],**policy)
+    with (
+     patch.object(self.driver,'add_peer') as add,
+     patch.object(self.driver,'observe',wraps=self.driver.observe) as observe,
+     patch.object(self.driver,'leases',wraps=self.driver.leases) as leases,
+    ):
+     for _ in range(2):
+      self.clock[0]+=agent.TICK
+      self.engine.tick()
+      self.assertNotIn(KEY3,self.driver.value['peers'])
+      self.assertFalse(self.driver.allowed)
+     add.assert_not_called()
+     self.assertEqual(observe.call_count,2)
+     self.assertEqual(leases.call_count,2)
+    self.user(id=user['id'])
+    self.engine.tick()
+    self.assertEqual(self.driver.value['peers'][KEY3]['allowed_ips'],addresses)
+    self.assertEqual(self.driver.allowed,set(agent.host_ips(addresses)))
+ def test_missing_peer_repair_waits_for_active_owner_and_respects_revocation(self):
+  user=self.user()
+  self.request('peer.create',{'public_key':KEY3,'user_id':user['id'],'name':'Owned device'})
+  self.user(id=user['id'],enabled=False)
+  self.driver.remove_peer(KEY3)
+  self.engine.tick()
+  self.assertNotIn(KEY3,self.driver.value['peers'])
+  self.user(id=user['id'])
+  self.engine.tick()
+  self.assertIn(KEY3,self.driver.value['peers'])
+  self.request('peer.revoke',{'public_key':KEY3})
+  self.driver.remove_peer(KEY3)
+  self.engine.tick()
+  self.assertNotIn(KEY3,self.driver.value['peers'])
+  self.assertFalse(self.driver.allowed)
  def test_ipv6_allocation_is_stable_unique_and_refuses_foreign_address(self):
   ipv6=agent.ipv6_addresses
   network=['fd42:6f70:78:77::1/64']
@@ -162,6 +207,43 @@ class PolicyTests(unittest.TestCase):
   self.budget();self.clock[0]+=agent.LEASE+1;self.engine.tick()
   self.assertIsNone(self.engine.budget_state()['remaining_bytes']);self.assertFalse(self.driver.global_allowed)
   self.assertEqual(self.budget(prior_usage_bytes=300)['estimated_used_bytes'],300)
+ def test_peer_reset_keeps_vnic_budget_and_marks_incomplete_user_history(self):
+  user=self.user(quota_bytes=50)
+  self.bind(KEY1,user)
+  other=self.user(name='Z user')
+  self.bind(KEY2,other)
+  before=self.budget()
+  self.driver.value['peers'][KEY1]['tx']+=40
+  self.clock[0]+=agent.TICK
+  self.engine.tick()
+  self.driver.value['peers'][KEY1].update(rx=3,tx=7)
+  self.driver.value['nics']['eth0']['tx']+=180
+  self.clock[0]+=agent.TICK
+  self.engine.tick()
+  after=self.engine.budget_state()
+  self.assertEqual(after['accounting_gaps'],before['accounting_gaps'])
+  self.assertEqual(after['estimated_used_bytes'],280)
+  self.assertTrue(self.driver.global_allowed)
+  self.assertEqual(self.driver.allowed,set(agent.host_ips(self.driver.value['peers'][KEY2]['allowed_ips'])))
+  history=self.request('usage.history',{'user_id':user['id'],'window':'day'})
+  self.assertEqual(history['month_used_bytes'],50)
+  self.assertEqual(history['recorded_bytes'],40)
+  self.assertEqual(next(b for b in history['buckets'] if b['ongoing'])['coverage'],'partial')
+ def test_vnic_reset_and_restart_still_block_until_explicit_recalibration(self):
+  for fault in ('reset','restart'):
+   with self.subTest(fault=fault):
+    self.budget()
+    if fault=='reset':self.driver.value['nics']['eth0']['tx']=5
+    else:self.driver.value['boot']='second'
+    self.clock[0]+=agent.TICK
+    self.engine.tick()
+    self.assertIsNone(self.engine.budget_state()['remaining_bytes'])
+    self.assertFalse(self.driver.global_allowed)
+    self.driver.value['peers'][KEY1].update(rx=0,tx=0)
+    self.engine.tick()
+    self.assertFalse(self.driver.global_allowed)
+    self.assertTrue(self.budget()['history_complete'])
+    self.assertTrue(self.driver.global_allowed)
  def test_full_observation_across_utc_month_rollover_resets_period_not_history(self):
   self.clock[0]=1793491199;self.engine.tick();self.budget(prior_usage_bytes=1000)
   self.clock[0]+=2;self.driver.value['nics']['eth0']['tx']+=25;self.engine.tick()

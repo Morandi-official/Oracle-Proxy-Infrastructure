@@ -99,7 +99,8 @@ def main():
                         profiles=context.request.get(BASE+'/api/flclash')
                         assert profiles.status==200 and isinstance(profiles.json().get('profiles'),list)
                         assert page.locator('#flclash').count()==1
-                        expect(page.locator('#flclash-status')).to_contain_text('WireGuard UDP 443')
+                        expect(page.locator('#flclash-status')).to_contain_text('更新订阅')
+                        expect(page.locator('#flclash-target')).to_be_visible()
                         assert page.locator('#flclash-form [name=confirm]').count()==0
                         telemetry=context.request.get(BASE+'/api/host-status')
                         assert telemetry.status==200

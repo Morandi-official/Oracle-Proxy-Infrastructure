@@ -303,8 +303,8 @@ def annotate_devices(snapshot):
     observe_usage(snapshot)
     # A live process or a warm/prepared handshake alone is not a connected VPN.
     # WireGuard-only profiles have no heartbeat, so use recent kernel handshake.
-    stamp=now.timestamp();observed=snapshot.get('observed_at');enforced=snapshot.get('enforced_at')
-    fresh=all(isinstance(at,(int,float)) and not isinstance(at,bool) and 0<=stamp-at<=snapshot.get('lease_seconds',20) for at in (observed,enforced)) and not snapshot.get('error')
+    stamp=now.timestamp();observed=snapshot.get('observed_at')
+    fresh=control.policy_fresh(snapshot, stamp)
     user_states={u['id']:u.get('status') for u in snapshot.get('users',[])}
     connected=[]
     for peer in snapshot.get('peers',[]):

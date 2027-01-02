@@ -4,17 +4,63 @@ const time = v => v ? new Date(v * 1000).toLocaleString('zh-CN', {timeZone:'Asia
 const size = v => {if (v === null || v === undefined) return '未知'; let n=Number(v), i=0; const u=['B','KB','MB','GB','TB']; while(n>=1000 && i<4){n/=1000;i++;} return `${n.toFixed(i ? 2 : 0)} ${u[i]}`;};
 const states={active:'可用',disabled:'已禁用',expired:'已到期',quota:'配额耗尽'};
 const errors={ENDPOINT_SELECTION_BUSY:'发布或切换正在进行，请稍后再试。',ENDPOINT_BINDING_NOT_VERIFIED:'至少一个地址的公网映射未通过校验，当前入口继续使用。',ENDPOINT_SWITCH_ROLLED_BACK:'应用失败，服务器已恢复原入口。',ENDPOINT_ROLLBACK_UNVERIFIED:'未能确认恢复，请核对服务器状态。',ENDPOINT_RESULT_UNCONFIRMED:'未能确认切换结果，请刷新页面核对当前入口。',ENDPOINT_CATALOG_STALE:'配置已更新，请刷新页面后再选择。',ENDPOINT_CATALOG_UNAVAILABLE:'暂时无法读取服务器上的入口配置。',ENDPOINT_NOT_IN_CATALOG:'所选地址不在已登记的入口目录中。',CONFIRM_ACTUAL_OCI_BINDINGS_FIRST:'请在 OCI 核对实际绑定后勾选确认。',INVALID_INGRESS_POLICY:'默认入口必须在该用户获准的 IP 范围内。',INGRESS_ISOLATION_NOT_READY:'入口隔离服务尚未就绪，请稍后刷新后再授权备用 IP。',INVALID_RATE:'限速须为0.1到10000 Mbps，空白表示不限。',ACCOUNT_CYCLE_ANCHOR_IMMUTABLE:'账号原始周期起点不能修改。',BANDWIDTH_APPLY_FAILED:'内核限速应用失败，受管流量已阻断，请检查控制服务。',CURRENT_PASSWORD_INCORRECT:"当前密码不正确。",PASSWORD_CONFIRMATION_MISMATCH:"两次新密码不一致。",PASSWORD_TOO_WEAK:"新密码强度不足，请换一个密码。",RATE_LIMITED:"操作过于频繁，请稍后再试。",PROFILE_CREATE_REJECTED:"配置创建未完成，请检查用户和设备名额；如有待核查项，先撤销它。",PROFILE_UNAVAILABLE:"该配置已停用、超额、过期或服务未就绪。",DEVICE_LIMIT_REACHED:'设备数量已达上限，请先撤销旧设备或调整上限。',DEVICE_REVOKED:'该设备已撤销，请在客户端重新生成设备身份。',REVOKE_DEVICES_BEFORE_LOWERING_LIMIT:'请先撤销多余设备，再降低上限。',USERNAME_ALREADY_EXISTS:'登录账号已被使用。',INVALID_USERNAME:'账号须为 3 至 64 位小写字母、数字、点、下划线或连字符。',PASSWORD_LENGTH_12_TO_128_REQUIRED:'密码长度须为 12 至 128 字符。',CONTROL_SERVICE_UNAVAILABLE:'控制服务不可用，当前数据不能作为实时状态。',BASELINE_CONFIRMATION_REQUIRED:'请核对账期用量并勾选确认。',HOST_ADDRESS_REQUIRED:'该 Peer 包含网段路由，暂不能纳管；只支持独立 /32 或 /128 设备地址。',NO_FREE_IPV4_TUNNEL_ADDRESS:'当前接口没有可分配的私有 IPv4 地址。',INVALID_PUBLIC_KEY:'请输入本机生成的 WireGuard 公钥，不是私钥。',PEER_ALREADY_EXISTS:'此 Peer 已存在，请使用“绑定 / 调整已有 Peer”。',PEER_NOT_FOUND:'未找到该 Peer，请刷新后选择已有设备。',INVALID_BUDGET:'额度必须大于零，安全余量必须小于额度。',OFFICIAL_USAGE_NOT_READY:'官方报表未就绪或已过期，请等定时查询完成；无法凭空校准。',CONTROL_UNAVAILABLE:'控制服务暂时不可用；已纳管流量仍受内核规则保护。'};
-let current=null, busy=false, budgetInitialized=false, lastBasic=0, baseAudit=[], activity=[];
+let current=null, budgetInitialized=false, baseAudit=[], activity=[];
 let feedbackTimer;
 function feedback(text, error=false){clearTimeout(feedbackTimer);el('feedback').hidden=false;el('feedback-text').textContent=text;el('feedback').classList.toggle('error',error);if(!error)feedbackTimer=setTimeout(()=>{el('feedback').hidden=true;},5500);}
 el('feedback-close').addEventListener('click',()=>{clearTimeout(feedbackTimer);el('feedback').hidden=true;});
 function reveal(node,block='nearest'){node.scrollIntoView({behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth',block});}
-async function api(path, value){
+async function api(path, value, controller){
  const options={credentials:'same-origin',redirect:'error',cache:'no-store'};
- if(value){options.method='POST';options.headers={'Content-Type':'application/json','X-CSRFToken':document.querySelector('[name=csrfmiddlewaretoken]').value};options.body=JSON.stringify(value);}
- const response=await fetch(path,options); const data=await response.json().catch(()=>({error:'INVALID_RESPONSE'}));
- if(!response.ok){if(response.status===401)throw new Error('登录已失效，请重新登录。');if(response.status===403)throw new Error('会话或页面验证已过期，请重新登录。');throw new Error(errors[data.error] || `操作未完成（${data.error || response.status}）。`);}
- return data;
+ let timer;
+ if(value){
+  options.method='POST';
+  options.headers={'Content-Type':'application/json','X-CSRFToken':document.querySelector('[name=csrfmiddlewaretoken]').value};
+  options.body=JSON.stringify(value);
+ }else{
+  // Only reads expire automatically. A timed-out write might already have been applied.
+  controller ??= new AbortController();
+  options.signal=controller.signal;
+  timer=setTimeout(()=>controller.abort(),8000);
+ }
+ try{
+  const response=await fetch(path,options);
+  const data=await response.json().catch(()=>null);
+  if(response.status===401)throw new Error('登录已失效，请重新登录。');
+  if(response.status===403)throw new Error('会话或页面验证已过期，请重新登录。');
+  if(!response.ok)throw new Error(errors[data?.error] || `操作未完成（${data?.error || response.status}）。`);
+  if(!data)throw new Error('未收到有效数据，请刷新核对。');
+  return data;
+ }catch(error){
+  if(options.signal?.aborted)throw new Error('读取超时，请稍后刷新。');
+  throw error;
+ }finally{clearTimeout(timer);}
+}
+
+// Independent reads: a delayed panel cannot block control or overwrite a newer snapshot.
+const panelReads=new Map();
+function cancelRead(name){
+ const previous=panelReads.get(name);
+ panelReads.delete(name);
+ previous?.abort();
+}
+async function readPanel(name,path,force,show,failed){
+ if(panelReads.has(name)){
+  if(!force)return false;
+  cancelRead(name);
+ }
+ const request=new AbortController();
+ panelReads.set(name,request);
+ try{
+  const data=await api(path,undefined,request);
+  if(panelReads.get(name)!==request)return false;
+  show(data);
+ }catch(error){
+  if(panelReads.get(name)!==request)return false;
+  failed(error);
+ }finally{
+  if(panelReads.get(name)===request)panelReads.delete(name);
+ }
+ return true;
 }
 function cell(row,value){const td=document.createElement('td');td.textContent=value;row.append(td);return td;}
 function button(parent,label,action){const b=document.createElement('button');b.type='button';b.textContent=label;b.addEventListener('click',action);parent.append(b);return b;}
@@ -47,12 +93,10 @@ function renderPortStatus(status){
  const latest=Math.max(0,...(status.rows || []).flatMap(row=>['windows','android'].map(p=>row[p]?.verified_at || 0)));
  el('port-status-note').textContent=(latest?'最近 '+time(latest)+' · ':'')+(status.available?'云端巡检可能延迟':'结果源暂不可用');
 }
-let portStatusBusy=false;
-async function refreshPortStatus(){
- if(portStatusBusy)return;portStatusBusy=true;
- try{renderPortStatus(await api('/api/port-monitor'));}
- catch{renderPortStatus({available:false,rows:[443,8443,51820].map(port=>({port}))});}
- finally{portStatusBusy=false;}
+function refreshPortStatus(force=false){
+ return readPanel('ports','/api/port-monitor',force,renderPortStatus,()=>{
+  renderPortStatus({available:false,rows:[443,8443,51820].map(port=>({port}))});
+ });
 }
 function render(data){
 
@@ -62,7 +106,7 @@ function render(data){
  el('balance-basis').textContent=b.history_complete ? '手工核对基线 + 本机增量估算' : '历史未核对 / 采集有缺口';
  el('egress-interface').textContent=`VNIC ${data.nics.join(', ') || '未知'} · 仅出站 TX`;
  const executionAge=Number.isFinite(data.enforced_at)?Date.now()/1000-data.enforced_at:null;
- const policyFresh=age!==null && age>=0 && age<=data.lease_seconds && executionAge!==null && executionAge>=0 && executionAge<=data.lease_seconds;
+ const policyFresh=age!==null && age>=0 && age<data.lease_seconds && executionAge!==null && executionAge>=0 && executionAge<data.lease_seconds;
  el('enforcement').textContent=data.error?'策略执行异常':!policyFresh?'执行状态未确认':b.guard_blocked?'总量保护已阻断':b.guard_enabled?'用户策略与总量保护正常':'用户策略执行正常';
  el('policy-evidence').textContent=`依据控制服务上报：最近采样 ${time(data.observed_at)}；最近执行 ${time(data.enforced_at)}；放行租约 ${data.lease_seconds} 秒；错误 ${data.error || '无'}；已纳管设备 ${data.peers.filter(p=>p.managed && !p.revoked).length} 台。服务对账号启停、到期、周期配额和已纳管设备执行规则；执行时间表示内核租约更新命令成功，不是网页独立读取并验证全部内核规则，也不证明每台设备已连通或逐包计量无缺口。服务器总量保护${b.guard_enabled?'已启用':'未启用'}，与用户策略分开。`;
  el('freshness').textContent=age===null?'暂无数据':age<0?'采样时钟异常':`采样 ${Math.floor(age)} 秒前 · 租约 ${data.lease_seconds} 秒`;
@@ -104,9 +148,11 @@ const labels={NOT_QUERIED:'尚未查询',METADATA_UNAVAILABLE:'实例元数据�
  renderDeviceGroups(data,users,peerRow);
  if(!budgetInitialized){const f=el('budget-form');f.elements.limit.value=b.limit_bytes/1e12;f.elements.reserve.value=b.reserve_bytes/1e9;f.elements.guard.checked=b.guard_enabled;budgetInitialized=true;}
  el('budget-detail').textContent=`UTC 账期 ${b.current_period}；安全余量 ${size(b.reserve_bytes)}；历史基线 ${b.baseline_at ? time(b.baseline_at) : '未核对'}；发现计数缺口 ${b.accounting_gaps} 次。保存额度/余量不会重置已用量；填写新基线则从当前时刻重新校准。`;
- const entries=[...baseAudit,...data.audit.map(a=>({occurred_at:a.at,actor:a.actor,action:a.action,resource:a.resource}))].sort((a,b)=>b.occurred_at-a.occurred_at).slice(0,10);
- renderActivity();
- el('audit-rows').replaceChildren(...entries.map(a=>{const r=document.createElement('tr');for(const v of [time(a.occurred_at),a.actor,a.action,a.resource])cell(r,v);return r;}));
+ renderAuditRows();
+}
+function renderAuditRows(){
+ const entries=[...baseAudit,...(current?.audit || []).map(a=>({occurred_at:a.at,actor:a.actor,action:a.action,resource:a.resource}))].sort((a,b)=>b.occurred_at-a.occurred_at).slice(0,10);
+ replaceRows('audit-rows',entries.map(a=>{const r=document.createElement('tr');for(const v of [time(a.occurred_at),a.actor,a.action,a.resource])cell(r,v);return r;}));
 }
 function renderDeviceGroups(data,users,peerRow){
  const rows=[], exceptions=[];const admin=data.administrator || {};
@@ -151,16 +197,77 @@ async function deleteDevice(p){
  if(await mutate('peer.delete',{public_key:p.public_key})){const f=el('peer-form');if(f.elements.public_key.value===p.public_key){f.reset();el('device-editor').open=false;}feedback('设备已删除，接入已停用，历史用量保留。');}
 }
 function renderActivity(){const max=Math.max(1,...activity.map(a=>a.count));const rows=activity.map(a=>{const row=document.createElement('div');row.className='activity-row';const name=document.createElement('span');name.textContent='◉ '+a.username;const meter=document.createElement('meter');meter.min=0;meter.max=max;meter.value=a.count;meter.setAttribute('aria-label',a.username+'近24小时操作次数');const count=document.createElement('span');count.textContent=a.count+' 次';row.append(name,meter,count);return row;});el('activity-chart').replaceChildren(...rows);if(!rows.length)el('activity-chart').textContent='近24小时暂无用户操作。';}
-// A subscription can be created or revoked while a poll still has the old list.
-let refreshPending=false;
-async function refresh(afterProfileChange=false){
- if(busy){if(afterProfileChange)refreshPending=true;return;}
- busy=true;el('refresh').disabled=true;try{if(Date.now()-lastBasic>30000){const [status,audit]=await Promise.all([api('/api/status'),api('/api/audit')]);lastBasic=Date.now();baseAudit=audit.entries;activity=audit.activity || [];el('identity').textContent=status.actor;el('identity').title=status.actor;const labels={ACTIVE:'运行中',INACTIVE:'未运行',PRESENT:'存在',ABSENT:'缺失',LISTENING:'监听中',NOT_LISTENING:'未监听'};for(const [id,k] of [['service','wg_service'],['interface','wg_interface'],['listener','udp_listener']])el(id).textContent=labels[status.snapshot?.[k]] || '未知';el('observed').textContent=status.snapshot?time(status.snapshot.observed_at):'尚无诊断';}render(await api('/api/control'));await refreshFlClash();await refreshHost();}catch(error){el('notice').classList.add('error');el('notice').textContent=`${error.message} 上次显示数据可能已过期。`;el('freshness').textContent='读取失败';}finally{
-  busy=false;el('refresh').disabled=false;
-  if(refreshPending){refreshPending=false;await refresh();}
- }
+function refreshStatus(force=false){
+ return readPanel('status','/api/status',force,status=>{
+  el('identity').textContent=status.actor;
+  el('identity').title=status.actor;
+  const labels={ACTIVE:'运行中',INACTIVE:'未运行',PRESENT:'存在',ABSENT:'缺失',LISTENING:'监听中',NOT_LISTENING:'未监听'};
+  for(const [id,key] of [['service','wg_service'],['interface','wg_interface'],['listener','udp_listener']]){
+   el(id).textContent=labels[status.snapshot?.[key]] || '未知';
+  }
+  el('observed').textContent=status.snapshot?time(status.snapshot.observed_at):'尚无诊断';
+ },()=>{
+  for(const id of ['service','interface','listener'])el(id).textContent='未知';
+  el('identity').textContent='账号信息暂不可用';
+  el('identity').removeAttribute('title');
+  el('observed').textContent='服务状态读取失败';
+ });
 }
-async function mutate(operation,data){try{render(await api('/api/control',{operation,data}));feedback('策略已保存并执行。');return true;}catch(error){feedback(error.message,true);return false;}}
+function refreshAudit(force=false){
+ const note=el('audit-freshness');
+ return readPanel('audit','/api/audit',force,audit=>{
+  if(!Array.isArray(audit.entries) || !Array.isArray(audit.activity || []))throw new Error('审计格式异常');
+  baseAudit=audit.entries.filter(Boolean);
+  activity=audit.activity || [];
+  renderAuditRows();
+  renderActivity();
+  note.textContent='最近 10 条';
+  note.classList.remove('amber');
+ },()=>{
+  note.textContent='审计读取失败，记录可能不完整';
+  note.classList.add('amber');
+ });
+}
+function refreshControl(force=false){
+ return readPanel('control','/api/control',force,data=>{
+  const first=!current;
+  render(data);
+  if(first && !force)refreshFlClash();
+ },error=>{
+  el('notice').classList.add('error');
+  el('notice').textContent=`${error.message} 上次显示数据可能已过期。`;
+  el('freshness').textContent='读取失败';
+  el('connections-freshness').textContent='连接状态未确认';
+ });
+}
+async function refresh(afterProfileChange=false){
+ if(!afterProfileChange){
+  refreshStatus(true);
+  refreshAudit(true);
+  refreshHost(true);
+  refreshPortStatus(true);
+ }
+ // Profile labels depend on the account snapshot. Invalidate a pending list immediately.
+ cancelRead('profiles');
+ if(await refreshControl(true))await refreshFlClash();
+}
+let latestWrite=0;
+async function mutate(operation,data){
+ const write=++latestWrite;
+ try{
+  const updated=await api('/api/control',{operation,data});
+  cancelRead('control');
+  if(write===latestWrite){
+   render(updated);
+   refreshFlClash();
+  }else{
+   // Concurrent saves may finish out of order. Read back their combined state.
+   refresh(true);
+  }
+  feedback('策略已保存并执行。');
+  return true;
+ }catch(error){feedback(error.message,true);return false;}
+}
 el('user-form').addEventListener('submit',async event=>{event.preventDefault();const f=event.currentTarget;const submit=f.querySelector('[type=submit]');submit.disabled=true;try{const ok=await mutate('account.save',{id:f.elements.id.value || null,name:f.elements.name.value,username:f.elements.username.value,password:f.elements.password.value,device_limit:Number(f.elements.device_limit.value),...(f.hasAttribute('data-single-public-endpoint') ? {} : {ingress_access:f.elements.ingress_access.value,ingress_preferred:f.elements.ingress_preferred.value}),quota_bytes:f.elements.quota.value===''?null:Math.round(Number(f.elements.quota.value)*1e9),download_bps:f.elements.download_mbps.value===''?null:Math.round(Number(f.elements.download_mbps.value)*1e6),upload_bps:f.elements.upload_mbps.value===''?null:Math.round(Number(f.elements.upload_mbps.value)*1e6),expires_at:f.elements.expires.value?Math.floor(new Date(f.elements.expires.value).getTime()/1000):null,enabled:f.elements.enabled.checked});if(ok)resetUser();}finally{submit.disabled=false;}});
 el('user-reset').addEventListener('click',resetUser);
 el('user-delete').addEventListener('click',()=>deleteUser(el('user-form').elements.id.value));
@@ -202,9 +309,6 @@ document.addEventListener('click',event=>{const icon=event.target.closest('.help
 document.addEventListener('keydown',event=>{if(event.key==='Escape')dismissHelp();});
 document.addEventListener('pointerover',event=>{const help=event.target.closest('.help');if(help){help.classList.remove('dismissed');positionHelp(help);}});
 document.addEventListener('focusin',event=>{const help=event.target.closest('.help');if(help){help.classList.remove('dismissed');positionHelp(help);}});
-el('refresh').addEventListener('click',()=>{refresh();refreshPortStatus();});refresh();refreshPortStatus();setInterval(()=>{if(!document.hidden){refresh();refreshPortStatus();}},5000);
-
-
 // Keep the sidebar aligned with the section being inspected, including keyboard/hash navigation.
 const sectionLinks=[...document.querySelectorAll('nav a[href^="#"]')];
 let navigationPending=false;
@@ -231,24 +335,25 @@ function addSubscriptionActions(actions,profile){
  });
  button(actions,'下载配置',async()=>{
   try{
-   const url=await profileLink(profile);
+   const target=el('flclash-target').value;
+   const url=new URL(await profileLink(profile));
+   url.searchParams.set('file',target);
    const response=await fetch(url,{credentials:'omit',cache:'no-store',redirect:'error',referrerPolicy:'no-referrer'});
    if(!response.ok)throw new Error('配置暂不可下载，请检查用户状态或刷新后重试。');
    const objectUrl=URL.createObjectURL(await response.blob());
    const a=document.createElement('a');
-   a.href=objectUrl;a.download='Proxy-Auto.yaml';a.referrerPolicy='no-referrer';
+   a.href=objectUrl;a.download='Proxy-Auto-'+target+'.yaml';a.referrerPolicy='no-referrer';
    document.body.append(a);a.click();
    setTimeout(()=>{a.remove();URL.revokeObjectURL(objectUrl);},10000);
   }catch(e){feedback(e.message,true);}
  });
 }
-async function refreshFlClash(){
- try{
-  const data=await api('/api/flclash');
+function refreshFlClash(force=true){
+ return readPanel('profiles','/api/flclash',force,data=>{
   const rows=data.profiles.map(p=>{
    const row=document.createElement('tr');
    const u=current?.users.find(u=>u.id===p.user_id);
-   cell(row,(u?.username || '已删除账号')+' / '+p.name);
+   cell(row,(u?.username || (current?'已删除账号':'等待核对账号'))+' / '+p.name);
    cell(row,({active:p.hysteria2_available?'可导入 · 自动切换':'可导入 · WireGuard',pending:'创建结果待核查',blocked:'暂停导入 · 核对用户状态',revoked:'已撤销'})[p.status] || p.status);
    cell(row,time(p.created_at)+(p.last_used_at?' · 最近握手 '+time(p.last_used_at):' · 尚无握手记录'));
    const actions=cell(row,'');actions.className='row-actions';
@@ -261,8 +366,8 @@ async function refreshFlClash(){
   });
   if(!rows.length){const row=document.createElement('tr');const c=cell(row,'暂无配置，为每台设备单独创建。');c.colSpan=4;rows.push(row);}
   replaceRows('flclash-rows',rows);
-  el('flclash-status').textContent='已有设备请直接复制订阅链接，替换 FlClash 中的旧地址，无需撤销或重新生成。';
- }catch(e){el('flclash-status').textContent=e.message;}
+  el('flclash-status').textContent='已有设备请更新订阅或重新下载配置，无需撤销或新增设备。';
+ },error=>{el('flclash-status').textContent=error.message+' 配置列表可能已过期。';});
 }
 el('flclash-form').addEventListener('submit',async event=>{event.preventDefault();const f=event.currentTarget;if(!f.reportValidity())return;const submit=f.querySelector('[type=submit]');submit.disabled=true;try{await api('/api/flclash/create',{user_id:f.elements.user_id.value});await refresh(true);feedback('配置已创建。请复制订阅链接，在 FlClash 中通过 URL 导入。');}catch(e){await refreshFlClash();feedback(e.message,true);}finally{updateFlClashCapacity();}});
 
@@ -285,9 +390,10 @@ function hostTrend(title,rows,key,color,unit){
 }
 let lastHostHistory=0,lastHostWindow='';
 el('host-window').addEventListener('change',()=>refreshHost(true));
-async function refreshHost(force=false){try{
+function refreshHost(force=false){
  const window=el('host-window').value;
- const data=await api('/api/host-status?window='+window),s=data.sample;el('host-freshness').textContent=data.stale?'采样已过期 / 尚无数据':data.age_seconds+' 秒前 · 10 秒采样';el('host-freshness').classList.toggle('amber',data.stale);
+ return readPanel('host','/api/host-status?window='+window,force,data=>{
+ const s=data.sample;el('host-freshness').textContent=data.stale?'采样已过期 / 尚无数据':data.age_seconds+' 秒前 · 10 秒采样';el('host-freshness').classList.toggle('amber',data.stale);
  if(!s){el('host-alerts').textContent='尚无系统采样，未知状态不能视为正常。';el('host-alerts').classList.add('error');return;}
  el('host-alerts').classList.toggle('error',data.stale || s.alerts.length>0);el('host-alerts').textContent=(data.stale?'采样已过期，以下为历史数据。 ':'')+(s.alerts.map(a=>a.message).join(' ') || '当前未触发阈值预警。');
  el('host-cpu').textContent=percent(s.cpu_percent);el('host-load').textContent=s.cpu_count+' vCPU · 负载 '+(s.load?.map(v=>v.toFixed(2)).join(' / ') || '未知');
@@ -301,7 +407,12 @@ async function refreshHost(force=false){try{
   el('host-history-basis').textContent=(data.bucket_seconds>=3600?data.bucket_seconds/3600+' 小时':data.bucket_seconds/60+' 分钟')+'采样均值 · 采集始于 '+time(data.recorded_from)+' · 时区 UTC+8；未采集处留空';
  }
  el('host-events').replaceChildren(...data.events.map(e=>{const li=document.createElement('li');li.textContent=time(e.at)+' · '+(e.action.endsWith('resolved')?'已恢复':'预警')+' · '+e.code;return li;}));if(!data.events.length){const li=document.createElement('li');li.textContent='暂无阈值变更记录';el('host-events').append(li);}
- }catch(e){el('host-freshness').textContent='读取失败';el('host-alerts').textContent='系统监控暂不可用，已显示的数据可能过期。';el('host-alerts').classList.add('error');}}
+ },()=>{
+  el('host-freshness').textContent='读取失败';
+  el('host-alerts').textContent='系统监控暂不可用，已显示的数据可能过期。';
+  el('host-alerts').classList.add('error');
+ });
+}
 // Read-only diagnostic reports load only while this section is expanded.
 let udpDiagnosticsBusy=false;
 async function refreshUdpDiagnostics(){
@@ -386,3 +497,15 @@ if (endpointForm) {
   finally { endpointForm.removeAttribute('aria-busy'); submit.disabled = fields.primary.disabled = fields.backup.disabled = false; }
  });
 }
+
+// Refresh only visible dashboards. Manual refresh and resuming a tab bypass the cadence.
+const polling=[
+ [refreshControl,5000], [refreshHost,10000], [refreshFlClash,15000],
+ [refreshStatus,30000], [refreshAudit,30000], [refreshPortStatus,150000],
+];
+for(const [read,interval] of polling){
+ setInterval(()=>{if(!document.hidden)read(false);},interval);
+}
+el('refresh').addEventListener('click',()=>refresh());
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh();});
+if(!document.hidden)refresh();

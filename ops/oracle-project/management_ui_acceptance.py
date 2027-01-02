@@ -106,7 +106,7 @@ def main():
         assert action=='revoke';engine.dispatch({'operation':'peer.delete','actor':'github:204281968','data':{'public_key':base64.b64encode(bytes([9])*32).decode()}})
         profiles_fixture.clear();data={'deleted':True}
       elif path=='/fixture-import/profile.yaml':
-       assert urlsplit(route.request.url).query=='transport=auto'
+       assert parse_qs(urlsplit(route.request.url).query)=={'transport':['auto'],'file':[target]}
        route.fulfill(status=200,headers={'Content-Type':'application/yaml','Content-Disposition':'attachment; filename=Proxy-UDP.yaml'},body=json.dumps({'proxies':[{'type':'wireguard','port':443}],'rules':['MATCH,Proxy UDP']}));return
       elif path=='/api/port-monitor':
        now=int(time.time())
@@ -120,8 +120,22 @@ def main():
       else:route.fulfill(status=404);return
       route.fulfill(status=200,content_type='application/json',body=json.dumps(data))
     page.route('**/*',serve)
+    # Keep programmatic scrolling deterministic before clicking edit/delete actions.
+    page.emulate_media(reduced_motion='reduce')
     try:
+     # Optional panel failures must not prevent the first account/control snapshot.
+     for route_path in ('status','audit','host-status*'):
+      page.route('**/api/'+route_path,lambda route:route.fulfill(status=503,json={'error':'UNAVAILABLE'}),times=1)
      page.goto('https://management-fixture.invalid/',wait_until='networkidle')
+     expect(page.locator('#user-rows')).to_contain_text('尚无用户')
+     expect(page.locator('#observed')).to_have_text('服务状态读取失败')
+     expect(page.locator('#audit-freshness')).to_contain_text('审计读取失败')
+     expect(page.locator('#host-freshness')).to_have_text('读取失败')
+     page.locator('#refresh').click()
+     expect(page.locator('#service')).to_have_text('运行中')
+     expect(page.locator('#audit-freshness')).to_have_text('最近 10 条')
+     expect(page.locator('#host-cpu')).to_have_text('25.0%')
+     print(f'SYNTHETIC_{name.upper()}_INDEPENDENT_CONTROL_AND_PANEL_RECOVERY=PASS',flush=True)
      rows=page.locator('#port-status-rows tr')
      expect(rows.nth(0).locator('td').nth(1)).to_have_text('正常')
      expect(rows.nth(0).locator('td').nth(2)).to_have_text('未通过')
@@ -250,7 +264,10 @@ def main():
      profile_row=page.locator('#flclash-rows tr').filter(has_text='ci-user01的第1个FlClash设备');expect(profile_row).to_contain_text('可导入')
      assert engine.device_count(user['id'])==3
      expect(page.get_by_role('button',name='生成配置',exact=True)).to_be_disabled()
-     with page.expect_download() as delivery:profile_row.get_by_role('button',name='下载配置',exact=True).click()
+     for target in ('windows-095','android-095','generic'):
+      page.locator('#flclash-target').select_option(target)
+      with page.expect_download() as delivery:profile_row.get_by_role('button',name='下载配置',exact=True).click()
+      assert delivery.value.suggested_filename==f'Proxy-Auto-{target}.yaml'
      config=json.loads(Path(delivery.value.path()).read_text());assert config['proxies'][0]['type']=='wireguard' and config['rules']==['MATCH,Proxy UDP']
      expect(profile_row.get_by_role('button',name=re.compile('Hysteria2'))).to_have_count(0)
      profiles_fixture[0]['hysteria2_available']=True

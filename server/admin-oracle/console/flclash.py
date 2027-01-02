@@ -57,7 +57,7 @@ def observe_usage(state):
     purge_revoked(state)
     now=timezone.now().timestamp()
     peers={p['public_key']:p for p in state.get('peers',[])}
-    rows=FlClashProfile.objects.exclude(phase='revoked')
+    rows=FlClashProfile.objects.exclude(phase='revoked').only('public_key','account_id','last_used_at')
     for row in rows:
         peer=peers.get(row.public_key)
         if not peer or peer.get('user_id')!=str(row.account_id):continue
@@ -70,8 +70,8 @@ def observe_usage(state):
 
 
 def available_user(state,user_id):
-    at=state.get('observed_at',0);now=timezone.now().timestamp()
-    if state.get('error') or not at or not 0<=now-at<=20:raise ValueError('CONTROL_SERVICE_UNAVAILABLE')
+    if not control.policy_fresh(state, timezone.now().timestamp()):
+        raise ValueError('CONTROL_SERVICE_UNAVAILABLE')
     user=next((u for u in state['users'] if u['id']==str(user_id)),None)
     if not user or user['status']!='active':raise ValueError('ACCOUNT_UNAVAILABLE')
     if state['budget']['guard_blocked']:raise ValueError('SERVER_BUDGET_BLOCKED')
@@ -83,9 +83,8 @@ def active_state(row, actor):
     state=control.call('state',actor,{})
     peer=next((p for p in state['peers'] if p['public_key']==row.public_key and p['user_id']==str(row.account_id)),None)
     user=next((u for u in state['users'] if u['id']==str(row.account_id)),None)
-    now=timezone.now().timestamp();at=state.get('observed_at',0)
-    if (row.phase!='active' or not peer or peer.get('revoked') or not user or
-        user['status']!='active' or state.get('error') or not at or not 0<=now-at<=20 or
+    if (row.phase!='active' or not peer or not peer.get('present') or peer.get('revoked') or not user or
+        user['status']!='active' or not control.policy_fresh(state, timezone.now().timestamp()) or
         state['budget']['guard_blocked']):raise ValueError('PROFILE_UNAVAILABLE')
     return state,peer,user
 
@@ -249,12 +248,15 @@ def profiles(request):
         state=control.call('state','system:health',{});observe_usage(state)
         rows=[]
         relay_ready = relay_settings() is not None
-        for row in FlClashProfile.objects.select_related('account').order_by('-created_at')[:2048]:
+        fresh = control.policy_fresh(state, timezone.now().timestamp())
+        peers = {(p['public_key'], p['user_id']): p for p in state['peers']}
+        users = {u['id']: u for u in state['users']}
+        for row in FlClashProfile.objects.defer('encrypted_material', 'token_hash').order_by('-created_at')[:2048]:
             item=summary(row)
-            peer=next((p for p in state['peers'] if p['public_key']==row.public_key and p['user_id']==str(row.account_id)),None)
-            user=next((u for u in state['users'] if u['id']==str(row.account_id)),None)
+            peer=peers.get((row.public_key, item['user_id']))
+            user=users.get(item['user_id'])
             if item['status']=='active' and (not peer or peer.get('revoked')):item['status']='revoked'
-            elif item['status']=='active' and (not user or user['status']!='active' or state.get('error') or state['budget']['guard_blocked'] or not 0<=timezone.now().timestamp()-state.get('observed_at',0)<=20):item['status']='blocked'
+            elif item['status']=='active' and (not fresh or not peer.get('present') or not user or user['status']!='active' or state['budget']['guard_blocked']):item['status']='blocked'
             item['hysteria2_available'] = relay_ready and item['status'] == 'active' and relay_allowed(peer, user)
             rows.append(item)
         return JsonResponse({'profiles':rows})
@@ -364,6 +366,14 @@ def download(request,profile_id,token):
         state,peer,user=active_state(row,'system:client-api')
         user_agent = tuple(request.headers.get('User-Agent', '').casefold().split())
         platform = STABLE_USER_AGENTS.get(user_agent)
+        # Browser downloads don't carry FlClash's own User-Agent. Only the
+        # automatic credential may request an explicit, tested file target.
+        if automatic and 'file' in request.GET:
+            targets = {'windows-095': 'windows', 'android-095': 'android', 'generic': None}
+            files = request.GET.getlist('file')
+            if len(files) != 1 or files[0] not in targets:
+                return HttpResponse(status=400)
+            platform = targets[files[0]]
         tuning = request.GET.get('tuning')
         # v0.9.5 protects Android sockets itself. Keep the older DIRECT
         # exception independent of transport performance preferences.

@@ -6,6 +6,15 @@ import struct
 SOCKET = '/run/oracle-proxy-control/control.sock'
 
 
+def policy_fresh(state, now):
+    """Both observation and enforcement must still be within the kernel lease."""
+    lease = state.get('lease_seconds', 20)
+    if state.get('error') or type(lease) is not int or not 0 < lease <= 20:
+        return False
+    return all(type(at) in (int, float) and 0 <= now - at < lease
+               for at in (state.get('observed_at'), state.get('enforced_at')))
+
+
 def call(operation, actor, data):
     body = json.dumps({'operation':operation,'actor':actor,'data':data},separators=(',',':')).encode()+b'\n'
     if len(body)>16384: raise ValueError('REQUEST_TOO_LARGE')

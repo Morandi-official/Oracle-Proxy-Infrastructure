@@ -1,14 +1,26 @@
 {
   "before": {
-    "console/flclash.py": "ab63d6e46caf05bc1cf5989ecf35511ca08b7374110b563a62c2bba9867acb2f",
-    "console/flclash_hysteria2.py": "a65b3a750b99ce8b752d76063081cbd9bb2585843fbe1f3d57a2c85455b0da03",
-    "static/console/app.js": "6364d91d883880aa0873cca5951105fd75f2d9467cd26720e233daef6f42c2a6",
-    "templates/dashboard.html": "ba4d7cac222fe00d4ba8c941f4f5fb71c7e5d48c39dcfe866e32d6f8f7c5f7a7"
-  },
-  "after": {
+    "console/control.py": "adc372fb12374ad8a8de06b8e84cf3856ccb466734db6c2121cb8724a5687a47",
+    "console/client_api.py": "55060b107b05eceae5833a3dde35be4572944212eb0f8293a5bb1b8ae7995099",
+    "console/views.py": "233577135fe3c07b365a4ef8caa86fd77c83c9a1b1217030706f515bf721ed26",
     "console/flclash.py": "c366278586816b13ebc6126efa78c88365b8e43aa1dd1d6f3e7717780dff9dd2",
     "console/flclash_hysteria2.py": "751cf7f84fe49b5dc984a327f67fc14903c51cc48c1ce12fe9f4ce8d0c92884d",
     "static/console/app.js": "6364d91d883880aa0873cca5951105fd75f2d9467cd26720e233daef6f42c2a6",
+    "static/console/style.css": "7f43946718b154ae544ca6060d2de934145772208651b126965a12b1aa1508c7",
     "templates/dashboard.html": "ba4d7cac222fe00d4ba8c941f4f5fb71c7e5d48c39dcfe866e32d6f8f7c5f7a7"
+  },
+  "after": {
+    "console/control.py": "6f11a80a1e3eaabf830e98042f3a8621575e93321d124196bfbdbad6ce3bb5dc",
+    "console/client_api.py": "591da6d9ec3ae354a8f38a6047c80928b7323a7e76043dc14377fc2c8732794a",
+    "console/views.py": "22a1b28c1157cc37598dc7ada3f0804a48588a3bbdeaccb961ed136f57a3dc45",
+    "console/flclash.py": "5828cc0266355d3393ff38c2af9a5dd056d5134de1837642e59c76e3aa9eda9a",
+    "console/flclash_hysteria2.py": "751cf7f84fe49b5dc984a327f67fc14903c51cc48c1ce12fe9f4ce8d0c92884d",
+    "static/console/app.js": "97a7bf32480a31403c32f6cdfb0baa99c3c7bd3b21447abfccf2307511261e38",
+    "static/console/style.css": "d0be102a787d1c39d71586ba7e97de90bb3ea546e83fcf1b21e0d2ead4b4fd11",
+    "templates/dashboard.html": "9f5cf2557f89ded079e87977345d46d06d7583329794d04068efe68143bb9d37"
+  },
+  "legacy_views": {
+    "before": "0d87c4056ba7e14e5256058d7b016939ef59b01f51dadbeafa47a9ab64927d30",
+    "after": "9ad8b2e9a7eca484f44e2f7ad446a7695b1efc92f8b06ff7a1d9814c85e6a733"
   }
 }

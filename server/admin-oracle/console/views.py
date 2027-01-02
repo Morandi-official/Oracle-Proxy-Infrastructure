@@ -299,7 +299,7 @@ def health(request):
     summary = {'ready':False}
     try:
         data=control.call('state','system:health' if local_auth.enabled() else f'github:{next(iter(settings.ADMIN_GITHUB_IDS))}',{})
-        summary={'ready':bool(data.get('observed_at') and not data.get('error')),
+        summary={'ready':control.policy_fresh(data, timezone.now().timestamp()),
                  'observed_at':data.get('observed_at'),'error':data.get('error'),
                  'user_count':len(data['users']),'peer_count':len(data['peers']),
                  'managed_peer_count':sum(p['managed'] for p in data['peers']),
